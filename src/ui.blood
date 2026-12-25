@@ -1,0 +1,750 @@
+/// UI bridge shared by the CLI and ACP front ends. State sits behind a shared mutex so helper
+/// functions can take `Ui` by borrow while streaming text and routing permission responses.
+namespace vein
+
+@derive(std.Json)
+struct AcpTextBlock {
+    @std.Json(rename: "type") kind: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct AcpLocation {
+    path: str,
+}
+
+@derive(std.Json)
+struct AcpChunkUpdate {
+    @std.Json(rename: "sessionUpdate") session_update: str,
+    content: AcpTextBlock,
+}
+
+@derive(std.Json)
+struct AcpChunkParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    update: AcpChunkUpdate,
+}
+
+@derive(std.Json)
+struct AcpToolUpdate {
+    @std.Json(rename: "sessionUpdate") session_update: str,
+    @std.Json(rename: "toolCallId") tool_call_id: str,
+    title: str,
+    @std.Json(omit_empty: true) name: str = "",
+    @std.Json(omit_empty: true) kind: str = "",
+    status: str = "pending",
+    @std.Json(raw: true, omit_empty: true, rename: "rawInput") raw_input: str = "",
+    @std.Json(omit_empty: true) locations: Vec<AcpLocation> = [],
+    @std.Json(omit_empty: true) content: Vec<AcpContent> = [],
+    @std.Json(raw: true, omit_empty: true, rename: "rawOutput") raw_output: str = "",
+}
+
+@derive(std.Json)
+struct AcpToolParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    update: AcpToolUpdate,
+}
+
+/// ACP `ToolCallContent`: either a wrapped content block (`kind == "content"`) or a `diff`.
+@derive(std.Json)
+struct AcpContent {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) content: Option<AcpTextBlock> = Option.None,
+    @std.Json(omit_empty: true) path: str = "",
+    @std.Json(omit_empty: true, rename: "oldText") old_text: str = "",
+    @std.Json(omit_empty: true, rename: "newText") new_text: str = "",
+}
+
+@derive(std.Json)
+struct AcpUsageUpdate {
+    @std.Json(rename: "sessionUpdate") session_update: str = "usage_update",
+    used: u64,
+    size: u64,
+}
+
+@derive(std.Json)
+struct AcpUsageParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    update: AcpUsageUpdate,
+}
+
+@derive(std.Json)
+struct PermToolCall {
+    @std.Json(rename: "toolCallId") tool_call_id: str,
+    title: str,
+    kind: str,
+    @std.Json(omit_empty: true) locations: Vec<AcpLocation> = [],
+    @std.Json(raw: true, omit_empty: true, rename: "rawInput") raw_input: str = "",
+}
+
+@derive(std.Json)
+struct PermOption {
+    @std.Json(rename: "optionId") option_id: str,
+    name: str,
+    kind: str,
+}
+
+@derive(std.Json)
+struct PermParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    @std.Json(rename: "toolCall") tool_call: PermToolCall,
+    options: Vec<PermOption>,
+}
+
+@derive(std.Json)
+struct PermOutcome {
+    outcome: str,
+    @std.Json(omit_empty: true, rename: "optionId") option_id: str = "",
+}
+
+@derive(std.Json)
+struct PermResult {
+    outcome: PermOutcome,
+}
+
+/// Event sent from a TUI turn worker to the terminal UI thread.
+@derive(std.Eq)
+pub struct TuiEvent {
+    pub kind: str,
+    pub text: str = "",
+    pub id: str = "",
+    pub title: str = "",
+    pub tool_kind: str = "",
+    pub status: str = "",
+    pub old_text: str = "",
+    pub new_text: str = "",
+    pub used: u64 = 0,
+    pub size: u64 = 0,
+    pub input_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_tokens: u64 = 0,
+    pub saved_chars: u64 = 0,
+    pub context_tokens: u64 = 0,
+}
+
+/// Shared between the TUI thread and the active turn worker for tool approvals.
+pub struct TuiShared {
+    pub approval_active: bool = false,
+    pub approval_id: u64 = 0,
+    pub approval_title: str = "",
+    pub approval_detail: str = "",
+    pub approval_kind: str = "",
+    pub approval_decision: str = "",
+}
+
+/// Mutable UI state shared across helpers.
+pub struct UiState {
+    pub kind: str,
+    pub session_id: str,
+    pub cwd: str,
+    pub approval: str,
+    pub interactive: bool,
+    pub at_line_start: bool,
+    pub streamed: bool,
+    pub pending: Map<u64, str>,
+    pub next_id: u64,
+    pub remembered: Map<str, str>,
+    pub tui_tx: Option<std.sync.Sink<TuiEvent>>,
+    pub tui_waker: Option<terminal.Waker>,
+    pub tui_shared: Option<std.sync.Shared<std.sync.Mutex<TuiShared>>>,
+}
+
+/// A linear handle: `state` is shared across helpers; `out_lock` serialises ACP stdout writes.
+pub struct Ui {
+    pub state: std.sync.Shared<std.sync.Mutex<UiState>>,
+    pub out_lock: std.sync.Shared<std.sync.Mutex<u64>>,
+}
+
+pub fn new_cli_ui(cwd: str, approval: str, interactive: bool) -> Ui {
+    let st: UiState = UiState {
+        kind: "cli",
+        session_id: "cli",
+        cwd: cwd.clone(),
+        approval: approval.clone(),
+        interactive,
+        at_line_start: true,
+        streamed: false,
+        pending: Map.new<u64, str>(),
+        next_id: 1u64,
+        remembered: Map.new<str, str>(),
+        tui_tx: Option.None,
+        tui_waker: Option.None,
+        tui_shared: Option.None,
+    }
+    Ui { state: std.sync.Shared.new_mutex<UiState>(st), out_lock: std.sync.Shared.new_mutex<u64>(0u64) }
+}
+
+pub fn new_acp_ui(session_id: str, cwd: str, next_id_start: u64, move out_lock: std.sync.Shared<std.sync.Mutex<u64>>) -> Ui {
+    let st: UiState = UiState {
+        kind: "acp",
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        approval: "acp",
+        interactive: true,
+        at_line_start: true,
+        streamed: false,
+        pending: Map.new<u64, str>(),
+        next_id: if next_id_start == 0u64 { 1u64 } else { next_id_start },
+        remembered: Map.new<str, str>(),
+        tui_tx: Option.None,
+        tui_waker: Option.None,
+        tui_shared: Option.None,
+    }
+    Ui { state: std.sync.Shared.new_mutex<UiState>(st), out_lock }
+}
+
+/// Creates a TUI-backed UI. Events flow to the TUI inbox; `waker` interrupts the UI wait.
+pub fn new_tui_ui(move tx: std.sync.Sink<TuiEvent>, waker: terminal.Waker, move shared: std.sync.Shared<std.sync.Mutex<TuiShared>>, session_id: str, cwd: str) -> Ui {
+    let st: UiState = UiState {
+        kind: "tui",
+        session_id: session_id.clone(),
+        cwd: cwd.clone(),
+        approval: "tui",
+        interactive: true,
+        at_line_start: true,
+        streamed: false,
+        pending: Map.new<u64, str>(),
+        next_id: 1u64,
+        remembered: Map.new<str, str>(),
+        tui_tx: Option.Some(tx),
+        tui_waker: Option.Some(waker),
+        tui_shared: Option.Some(shared),
+    }
+    Ui { state: std.sync.Shared.new_mutex<UiState>(st), out_lock: std.sync.Shared.new_mutex<u64>(0u64) }
+}
+
+fn drop_ui_state(move st: UiState) {
+    let UiState { kind, session_id, cwd, approval, interactive, at_line_start, streamed, pending, next_id, remembered, tui_tx, tui_waker, tui_shared } = st
+    let _ = kind
+    let _ = session_id
+    let _ = cwd
+    let _ = approval
+    let _ = interactive
+    let _ = at_line_start
+    let _ = streamed
+    let _ = pending
+    let _ = next_id
+    let _ = remembered
+    let _ = tui_waker
+    match move tui_tx {
+        .Some(tx) => tx.release(),
+        .None => (),
+    }
+    match move tui_shared {
+        .Some(h) => std.sync.Shared.release_mutex(move h),
+        .None => (),
+    }
+}
+
+/// Releases one owning handle to a UiState, disposing linear fields only on the final handle.
+pub fn release_ui_state(move state: std.sync.Shared<std.sync.Mutex<UiState>>) {
+    std.sync.Shared.release_mutex_with<UiState>(move state, |move st| drop_ui_state(move st))
+}
+
+/// Sends one event to the TUI inbox and wakes the UI thread.
+fn tui_emit(ui: Ui, ev: TuiEvent) needs { terminal.TermWakeSys } {
+    std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+        if st.kind == "tui" {
+            if st.tui_tx is .Some(tx) {
+                let sink: std.sync.Sink<TuiEvent> = tx.share()
+                let item: TuiEvent = ev.clone()
+                match sink.send(move item) {
+                    .Ok(_) => (),
+                    .Err(_) => (),
+                }
+                sink.release()
+                if st.tui_waker is .Some(w) {
+                    let _ = w.wake()
+                }
+            }
+        }
+    })
+}
+
+/// Releases the shared state and the ACP output producer.
+pub fn Ui.close(move ui: Ui) {
+    let Ui { state, out_lock } = move ui
+    release_ui_state(move state)
+    std.sync.Shared.release_mutex(move out_lock)
+}
+
+/// Returns a new shared handle to this UI state (for routing client responses to the active turn).
+pub fn Ui.share_state(ui: Ui) -> std.sync.Shared<std.sync.Mutex<UiState>> {
+    ui.state.share()
+}
+
+pub fn Ui.is_acp(ui: Ui) -> bool {
+    std.sync.Shared.with_mutex<UiState, bool>(ui.state, { st => st.kind == "acp" })
+}
+
+fn acp_send_line(ui: Ui, line: str) needs { std.sys.Stdio } {
+    send_line(ui.out_lock, line)
+}
+
+fn send_acp_notification(ui: Ui, method: str, params_json: str) -> bool needs { std.sys.Stdio } {
+    acp_send_line(ui, encode_notification(method, params_json))
+    true
+}
+
+/// Stores a response from the ACP client for the task waiting on its id.
+pub fn deliver_to_ui(state: view std.sync.Shared<std.sync.Mutex<UiState>>, raw_line: str) {
+    let parsed: Option<Envelope> = try { .Some(parse_envelope(raw_line.clone())?) } catch { _ => .None }
+    let .Some(env) = parsed else { return }
+    if env.id.is_empty() { return }
+    let .Some(id) = id_as_u64(env.id.clone()) else { return }
+    std.sync.Shared.with_mutex<UiState, ()>(state, { mut st =>
+        let _ = st.pending.insert(id, raw_line.clone())
+        ()
+    })
+}
+
+fn cli_write(text: str) needs { std.sys.Stdio } {
+    if text.is_empty() { return }
+    try { std.sys.Stdio.write_out(text.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn cli_eprintln(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text.clone())
+}
+
+/// Streams assistant text. CLI writes raw text; ACP emits `agent_message_chunk`.
+pub fn Ui.text(ui: Ui, chunk: str) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    if chunk.is_empty() { return }
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st =>
+        st.streamed = true
+        let ends_nl: bool = chunk.ends_with("\n")
+        st.at_line_start = ends_nl
+        st.kind.clone()
+    })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent { kind: "text".clone(), text: chunk.clone() })
+        return
+    }
+    if kind == "acp" {
+        let params: AcpChunkParams = AcpChunkParams {
+            session_id: std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.session_id.clone() }),
+            update: AcpChunkUpdate {
+                session_update: "agent_message_chunk",
+                content: AcpTextBlock { kind: "text", text: chunk.clone() },
+            },
+        }
+        let _ = send_acp_notification(ui, "session/update", std.json.encode<AcpChunkParams>(params))
+    } else {
+        cli_write(chunk)
+    }
+}
+
+/// Streams reasoning text. CLI ignores it; ACP emits `agent_thought_chunk`.
+pub fn Ui.thought(ui: Ui, chunk: str) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    if chunk.is_empty() { return }
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent { kind: "thought".clone(), text: chunk.clone() })
+        return
+    }
+    if kind != "acp" { return }
+    let params: AcpChunkParams = AcpChunkParams {
+        session_id: std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.session_id.clone() }),
+        update: AcpChunkUpdate {
+            session_update: "agent_thought_chunk",
+            content: AcpTextBlock { kind: "text", text: chunk.clone() },
+        },
+    }
+    let _ = send_acp_notification(ui, "session/update", std.json.encode<AcpChunkParams>(params))
+}
+
+fn acp_tool_params(ui: Ui, update: AcpToolUpdate) -> str {
+    let params: AcpToolParams = AcpToolParams {
+        session_id: std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.session_id.clone() }),
+        update: update.clone(),
+    }
+    std.json.encode<AcpToolParams>(params)
+}
+
+fn locations_of(paths: Vec<str>) -> Vec<AcpLocation> {
+    let out: Vec<AcpLocation> = []
+    for p in paths { out.push(AcpLocation { path: p.clone() }) }
+    out
+}
+
+fn raw_or_empty(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    // rawInput must be valid JSON in the notification; fall back to omitting it.
+    let valid: bool = try { let _ = std.json.decode<std.json.Value>(raw.clone())?; true } catch { _ => false }
+    if valid { raw.clone() } else { "" }
+}
+
+/// Reports a new tool call (`status = pending`).
+pub fn Ui.tool_call(ui: Ui, call: ToolCall, preview: ToolPreview) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent {
+            kind: "tool_call".clone(),
+            id: call.id.clone(),
+            title: preview.title.clone(),
+            tool_kind: preview.kind.clone(),
+            status: "pending".clone(),
+        })
+        return
+    }
+    if kind != "acp" { return }
+    let update: AcpToolUpdate = AcpToolUpdate {
+        session_update: "tool_call",
+        tool_call_id: call.id.clone(),
+        title: preview.title.clone(),
+        name: call.name.clone(),
+        kind: preview.kind.clone(),
+        status: "pending",
+        raw_input: raw_or_empty(call.arguments.clone()),
+        locations: locations_of(preview.locations.clone()),
+        content: [],
+        raw_output: "",
+    }
+    let _ = send_acp_notification(ui, "session/update", acp_tool_params(ui, update))
+}
+
+fn tool_status(ui: Ui, call: ToolCall, preview: ToolPreview, status: str, content: Vec<AcpContent>, raw_output: str) needs { std.sys.Stdio } {
+    if !ui.is_acp() { return }
+    let update: AcpToolUpdate = AcpToolUpdate {
+        session_update: "tool_call_update",
+        tool_call_id: call.id.clone(),
+        title: preview.title.clone(),
+        name: "",
+        kind: preview.kind.clone(),
+        status: status.clone(),
+        raw_input: "",
+        locations: locations_of(preview.locations.clone()),
+        content: content.clone(),
+        raw_output: raw_output.clone(),
+    }
+    let _ = send_acp_notification(ui, "session/update", acp_tool_params(ui, update))
+}
+
+pub fn Ui.tool_running(ui: Ui, call: ToolCall, preview: ToolPreview) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent {
+            kind: "tool_update".clone(),
+            id: call.id.clone(),
+            title: preview.title.clone(),
+            tool_kind: preview.kind.clone(),
+            status: "in_progress".clone(),
+        })
+    } else if kind == "acp" {
+        tool_status(ui, call, preview, "in_progress", [], "")
+    } else {
+        cli_eprintln("→ ${preview.title}")
+    }
+}
+
+/// Reports completion or failure of a tool call, including a diff for file edits/writes.
+pub fn Ui.tool_finished(ui: Ui, call: ToolCall, preview: ToolPreview, ok: bool, summary: str, old_text: str, new_text: str, saved_chars: u64) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent {
+            kind: "tool_update".clone(),
+            id: call.id.clone(),
+            title: preview.title.clone(),
+            tool_kind: preview.kind.clone(),
+            status: if ok { "completed".clone() } else { "failed".clone() },
+            text: summary.clone(),
+            old_text: old_text.clone(),
+            new_text: new_text.clone(),
+        })
+        return
+    }
+    if kind == "acp" {
+        let content: Vec<AcpContent> = []
+        let label: str = if ok { summary.clone() } else { "Failed: $summary" }
+        content.push(AcpContent {
+            kind: "content",
+            content: Option.Some(AcpTextBlock { kind: "text", text: label.clone() }),
+            path: "", old_text: "", new_text: "",
+        })
+        if ok && !preview.locations.is_empty() && (preview.kind == "edit") && (old_text.len + new_text.len > 0u64) {
+            content.push(AcpContent {
+                kind: "diff",
+                content: Option.None,
+                path: preview.locations[0u64].clone(),
+                old_text: clip(old_text.clone(), 262_144u64),
+                new_text: clip(new_text.clone(), 262_144u64),
+            })
+        }
+        let raw_out: str = if ok { r#"{"ok":true}"# } else { r#"{"ok":false}"# }
+        tool_status(ui, call, preview, if ok { "completed" } else { "failed" }, content, raw_out)
+    } else {
+        if !ok { cli_eprintln("  ✗ $summary") }
+        let _ = saved_chars
+    }
+}
+
+/// Emits ACP `usage_update` so T3 Code can show context usage. No-op in the CLI.
+pub fn Ui.usage(ui: Ui, used: u64, size: u64) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent { kind: "usage".clone(), used, size })
+        return
+    }
+    if kind != "acp" { return }
+    let params: AcpUsageParams = AcpUsageParams {
+        session_id: std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.session_id.clone() }),
+        update: AcpUsageUpdate { session_update: "usage_update", used, size },
+    }
+    let _ = send_acp_notification(ui, "session/update", std.json.encode<AcpUsageParams>(params))
+}
+
+/// Prints a one-line status message to the CLI; ACP front ends rely on tool updates instead.
+pub fn Ui.notice(ui: Ui, text: str) needs { std.sys.Stdio, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "tui" {
+        tui_emit(ui, TuiEvent { kind: "notice".clone(), text: text.clone() })
+        return
+    }
+    if kind == "acp" { return }
+    cli_eprintln(text)
+}
+
+/// Finishes a streamed CLI answer with a newline. No-op for ACP.
+pub fn Ui.finish_turn(ui: Ui) needs { std.sys.Stdio } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st =>
+        let k: str = st.kind.clone()
+        if k == "cli" && st.streamed && !st.at_line_start {
+            cli_write("\n")
+        }
+        st.streamed = false
+        st.at_line_start = true
+        k
+    })
+    let _ = kind
+}
+
+/// Prints a compact post-turn stat line in CLI mode only.
+pub fn Ui.stats(ui: Ui, text: str) needs { std.sys.Stdio } {
+    if ui.is_acp() { return }
+    cli_eprintln(text)
+}
+
+pub fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut buf, 1u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 {
+            if out.len() == 0u64 { return .None }
+            return .Some(out.to_str() ?? "")
+        }
+        let b: u8 = buf.view_of()[0u64]
+        if b == 10u8 {
+            return .Some(out.to_str() ?? "")
+        }
+        if b != 13u8 {
+            out.push_byte(b)
+        }
+        if out.len() > 4096u64 {
+            return .Some(out.to_str() ?? "")
+        }
+    }
+}
+
+fn permission_prompt(title: str, name: str) -> Option<str> needs { std.sys.Stdio } {
+    cli_write("Allow ${title}? [y]once [a]lways [N]o [d]eny always: ")
+    let answer: Option<str> = read_stdin_line()
+    cli_write("\n")
+    answer
+}
+
+/// Asks the user (or the ACP client) to approve a tool call. Reads and searches never reach this.
+pub fn Ui.approve(ui: Ui, call: ToolCall, preview: ToolPreview, cancel: Option<std.tasks.CancelToken>) -> bool needs { std.sys.Stdio, std.tasks.Tasks, terminal.TermWakeSys } {
+    let kind: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.kind.clone() })
+    if kind == "cli" {
+        let decision: (str, bool) = std.sync.Shared.with_mutex<UiState, (str, bool)>(ui.state, { st =>
+            if st.remembered.contains(call.name.clone()) {
+                let v: str = st.remembered.get(call.name.clone()) ?? "deny"
+                (v.clone(), st.approval != "deny")
+            } else {
+                (st.approval.clone(), st.interactive)
+            }
+        })
+        let (approval, interactive): (str, bool) = decision
+        if approval == "auto" { return true }
+        if approval == "deny" { return false }
+        let prior: Option<str> = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { st => st.remembered.lookup(call.name.clone()) })
+        if prior is .Some("allow") { return true }
+        if prior is .Some("deny") { return false }
+        if !interactive {
+            cli_eprintln("  Permission required for ${preview.title}; pass --yolo to auto-approve in non-interactive mode.")
+            return false
+        }
+        let .Some(answer) = permission_prompt(preview.title.clone(), call.name.clone()) else { return false }
+        let choice: str = std.text.lower(answer.trim().clone())
+        if choice == "y" || choice == "yes" {
+            return true
+        }
+        if choice == "a" || choice == "always" {
+            std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+                let _ = st.remembered.insert(call.name.clone(), "allow".clone())
+                ()
+            })
+            return true
+        }
+        if choice == "d" || choice == "deny" {
+            std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+                let _ = st.remembered.insert(call.name.clone(), "deny".clone())
+                ()
+            })
+        }
+        return false
+    }
+
+    if kind == "tui" {
+        let remembered: Option<str> = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { st => st.remembered.lookup(call.name.clone()) })
+        if remembered is .Some("allow") { return true }
+        if remembered is .Some("deny") { return false }
+        let shared_opt: Option<std.sync.Shared<std.sync.Mutex<TuiShared>>> = std.sync.Shared.with_mutex<UiState, Option<std.sync.Shared<std.sync.Mutex<TuiShared>>>>(ui.state, { mut st =>
+            match st.tui_shared {
+                .Some(h) => .Some(h.share()),
+                .None => .None,
+            }
+        })
+        let .Some(shared) = shared_opt else { return false }
+        let req_id: u64 = std.sync.Shared.with_mutex<UiState, u64>(ui.state, { mut st =>
+            let n: u64 = st.next_id
+            st.next_id += 1u64
+            n
+        })
+        let detail: str = clip(call.arguments.clone(), 480u64)
+        std.sync.Shared.with_mutex<TuiShared, ()>(shared, { mut sh =>
+            sh.approval_active = true
+            sh.approval_id = req_id
+            sh.approval_title = preview.title.clone()
+            sh.approval_detail = detail.clone()
+            sh.approval_kind = preview.kind.clone()
+            sh.approval_decision = "".clone()
+        })
+        let id_text: str = "$req_id"
+        tui_emit(ui, TuiEvent {
+            kind: "approval".clone(),
+            id: id_text,
+            title: preview.title.clone(),
+            text: detail.clone(),
+            tool_kind: preview.kind.clone(),
+            status: "pending".clone(),
+        })
+        let started: u64 = std.perf.now_ns()
+        let timeout_ns: u64 = 3_600_000_000_000u64
+        let decision: str = ""
+        loop {
+            let d: str = std.sync.Shared.with_mutex<TuiShared, str>(shared, { sh => sh.approval_decision.clone() })
+            if !d.is_empty() {
+                decision = d
+                break
+            }
+            if cancel is .Some(tok) {
+                if tok.is_cancelled() { break }
+            }
+            if std.perf.now_ns() - started > timeout_ns { break }
+            try { std.tasks.sleep(std.time.millis(20i64))? } catch { std.tasks.Cancelled { .. } => break }
+        }
+        std.sync.Shared.with_mutex<TuiShared, ()>(shared, { mut sh =>
+            sh.approval_active = false
+            sh.approval_id = 0u64
+            sh.approval_title = "".clone()
+            sh.approval_detail = "".clone()
+            sh.approval_kind = "".clone()
+            sh.approval_decision = "".clone()
+        })
+        std.sync.Shared.release_mutex(move shared)
+        if decision == "allow" { return true }
+        if decision == "always" {
+            std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+                let _ = st.remembered.insert(call.name.clone(), "allow".clone())
+                ()
+            })
+            return true
+        }
+        if decision == "never" {
+            std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+                let _ = st.remembered.insert(call.name.clone(), "deny".clone())
+                ()
+            })
+        }
+        if decision == "deny" || decision == "never" { return false }
+        return cancel is .Some(tok2) && !tok2.is_cancelled() && false
+    }
+
+    // ACP: consult remembered decisions, then send session/request_permission and wait.
+    let remembered: Option<str> = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { st => st.remembered.lookup(call.name.clone()) })
+    if remembered is .Some("allow") { return true }
+    if remembered is .Some("deny") { return false }
+    let session_id: str = std.sync.Shared.with_mutex<UiState, str>(ui.state, { st => st.session_id.clone() })
+    let params: PermParams = PermParams {
+        session_id,
+        tool_call: PermToolCall {
+            tool_call_id: call.id.clone(),
+            title: preview.title.clone(),
+            kind: preview.kind.clone(),
+            locations: locations_of(preview.locations.clone()),
+            raw_input: raw_or_empty(call.arguments.clone()),
+        },
+        options: [
+            PermOption { option_id: "allow-once", name: "Allow once", kind: "allow_once" },
+            PermOption { option_id: "allow-always", name: "Allow ${call.name} for this session", kind: "allow_always" },
+            PermOption { option_id: "reject-once", name: "Reject", kind: "reject_once" },
+            PermOption { option_id: "reject-always", name: "Reject ${call.name} for this session", kind: "reject_always" },
+        ],
+    }
+    let id: u64 = std.sync.Shared.with_mutex<UiState, u64>(ui.state, { mut st =>
+        let n: u64 = st.next_id
+        st.next_id += 1u64
+        n
+    })
+    let line: str = encode_request(id, "session/request_permission", std.json.encode<PermParams>(params))
+    acp_send_line(ui, line)
+    let started: u64 = std.perf.now_ns()
+    let timeout_ns: u64 = 3_600_000_000_000u64
+    let raw: Option<str> = loop {
+        let found: Option<str> = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { mut st =>
+            match st.pending.shift_remove(id) {
+                .Some(v) => .Some(v),
+                .None => .None,
+            }
+        })
+        if found is .Some(v) { break .Some(v) }
+        if cancel is .Some(tok) {
+            if tok.is_cancelled() {
+                let _ = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { mut st => st.pending.shift_remove(id) })
+                break .None
+            }
+        }
+        if std.perf.now_ns() - started > timeout_ns {
+            let _ = std.sync.Shared.with_mutex<UiState, Option<str>>(ui.state, { mut st => st.pending.shift_remove(id) })
+            break .None
+        }
+        try { std.tasks.sleep(std.time.millis(2i64))? } catch {
+            std.tasks.Cancelled { .. } => break .None,
+        }
+    }
+    let .Some(response_line) = raw else { return false }
+    let parsed: Option<Envelope> = try { .Some(parse_envelope(response_line.clone())?) } catch { _ => .None }
+    let .Some(env) = parsed else { return false }
+    if env.result.is_empty() { return false }
+    let result: Option<PermResult> = try { .Some(std.json.decode<PermResult>(env.result.clone())?) } catch { _ => .None }
+    let .Some(res) = result else { return false }
+    if res.outcome.outcome != "selected" { return false }
+    let option_id: str = res.outcome.option_id.clone()
+    if option_id == "allow-once" { return true }
+    if option_id == "allow-always" {
+        std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+            let _ = st.remembered.insert(call.name.clone(), "allow".clone())
+            ()
+        })
+        return true
+    }
+    if option_id == "reject-always" {
+        std.sync.Shared.with_mutex<UiState, ()>(ui.state, { mut st =>
+            let _ = st.remembered.insert(call.name.clone(), "deny".clone())
+            ()
+        })
+    }
+    false
+}

@@ -1,0 +1,151 @@
+/// Session persistence: one JSON file per session under the user's data directory. The agent
+/// context is pruned at request time, while on-disk history keeps full messages for replay.
+namespace vein
+
+@derive(std.Json)
+pub struct StoredSession {
+    pub id: str,
+    pub cwd: str,
+    pub title: str = "",
+    @std.Json(rename: "createdAt") pub created_at: i64 = 0,
+    @std.Json(rename: "updatedAt") pub updated_at: i64 = 0,
+    pub model: str = "",
+    pub mode: str = "build",
+    /// `tui` or `acp`; empty for sessions created before this field existed.
+    pub origin: str = "",
+    pub messages: Vec<Message> = [],
+    pub usage: Usage = Usage {},
+}
+
+pub fn now_epoch_secs() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
+pub fn new_session_id() -> str needs { std.sys.Clock, std.sys.Process } {
+    let t: u64 = std.sys.Clock.now()
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    "sess_${hex_u64(t)}_${hex_u64(pid)}"
+}
+
+/// Session ids come from clients on `session/load` and become file names; refuse anything outside
+/// a conservative ASCII set so they can never escape the sessions directory.
+pub fn safe_session_id(id: str) -> bool {
+    if id.is_empty() || id.len > 128u64 { return false }
+    for i in 0..id.len {
+        let b: u8 = id.byte(i)
+        let ok: bool = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    if id == "." || id == ".." { return false }
+    true
+}
+
+pub fn make_title(prompt: str) -> str {
+    let trimmed: str = prompt.trim().clone()
+    let nl: Option<u64> = try { Option.Some(trimmed.find("\n")?) } catch { std.NotFound { .. } => Option.None }
+    let first: str = match nl {
+        .Some(at) => trimmed[0u64..at].clone(),
+        .None => trimmed.clone(),
+    }
+    clip(first.trim().clone(), 72u64)
+}
+
+fn two_digits(n: i64) -> str {
+    if n < 10i64 { "0$n" } else { "$n" }
+}
+
+fn four_digits(n: i64) -> str {
+    if n < 10i64 { "000$n" } else if n < 100i64 { "00$n" } else if n < 1000i64 { "0$n" } else { "$n" }
+}
+
+/// Formats Unix epoch seconds as an ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) for ACP
+/// `session/list` and `session_info_update`.
+pub fn iso8601_utc(epoch_secs: i64) -> str {
+    let secs: i64 = if epoch_secs < 0i64 { 0i64 } else { epoch_secs }
+    let days: i64 = secs / 86400i64
+    let rem: i64 = secs % 86400i64
+    let hour: i64 = rem / 3600i64
+    let minute: i64 = (rem % 3600i64) / 60i64
+    let second: i64 = rem % 60i64
+    // Howard Hinnant's civil-from-days algorithm.
+    let z: i64 = days + 719468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = mp + (if mp < 10i64 { 3i64 } else { -9i64 })
+    let y: i64 = y0 + (if m <= 2i64 { 1i64 } else { 0i64 })
+    "${four_digits(y)}-${two_digits(m)}-${two_digits(d)}T${two_digits(hour)}:${two_digits(minute)}:${two_digits(second)}Z"
+}
+
+pub fn session_path_in(dir: str, id: str) -> str {
+    "$dir/$id.json"
+}
+
+pub fn save_session_in(dir: str, sess: StoredSession) -> Result<(), str> needs { std.sys.Fs } {
+    if !safe_session_id(sess.id.clone()) { return .Err("invalid session id") }
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        let text: str = std.json.encode<StoredSession>(sess.clone())
+        std.sys.Fs.write_atomic(session_path_in(dir.clone(), sess.id.clone()), text.clone())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err("cannot save session ${sess.id}: $kind"),
+    }
+}
+
+pub fn save_session(sess: StoredSession) -> Result<(), str> needs { std.sys.Fs, std.sys.Env } {
+    save_session_in(sessions_dir(), sess)
+}
+
+pub fn load_session_in(dir: str, id: str) -> Option<StoredSession> needs { std.sys.Fs } {
+    if !safe_session_id(id.clone()) { return .None }
+    let path: str = session_path_in(dir, id.clone())
+    let there: bool = std.sys.Fs.exists(path.clone()) ?? false
+    if !there { return .None }
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => return .None }
+    let sess: Option<StoredSession> = try { .Some(std.json.decode<StoredSession>(text.clone())?) } catch { _ => .None }
+    sess
+}
+
+pub fn load_session(id: str) -> Option<StoredSession> needs { std.sys.Fs, std.sys.Env } {
+    load_session_in(sessions_dir(), id)
+}
+
+pub fn list_sessions_in(dir: str) -> Vec<StoredSession> needs { std.sys.Fs } {
+    let out: Vec<StoredSession> = []
+    let there: bool = std.sys.Fs.exists(dir.clone()) ?? false
+    if !there { return out }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir.clone()) catch { _ => return out }
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if !e.name.ends_with(".json") { continue }
+        let id: str = e.name[0u64..e.name.len - 5u64].clone()
+        let sess: Option<StoredSession> = load_session_in(dir.clone(), id)
+        if sess is .Some(s) { out.push(s) }
+        if out.len() >= 200u64 { break }
+    }
+    out.sort_by { a: StoredSession, b: StoredSession => b.updated_at.cmp(a.updated_at) }
+    out
+}
+
+pub fn list_sessions() -> Vec<StoredSession> needs { std.sys.Fs, std.sys.Env } {
+    list_sessions_in(sessions_dir())
+}
+
+/// Deletes a session file; returns false when it was absent or the id is invalid.
+pub fn delete_session(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !safe_session_id(id.clone()) { return false }
+    let path: str = session_path_in(sessions_dir(), id.clone())
+    let there: bool = std.sys.Fs.exists(path.clone()) ?? false
+    if !there { return false }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

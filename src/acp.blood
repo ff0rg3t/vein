@@ -1,0 +1,1068 @@
+/// Agent Client Protocol v1 server over newline-delimited JSON-RPC on stdio. T3 Code runs
+/// `vein acp` as a local ACP command. Prompts execute in forked tasks so `session/cancel` and
+/// permission responses keep flowing through the reader loop while a model call is in flight.
+namespace vein
+
+// ---------- ACP response shapes ----------
+
+@derive(std.Json)
+struct Empty {}
+
+@derive(std.Json)
+struct ImplInfo {
+    name: str,
+    title: str,
+    version: str,
+}
+
+@derive(std.Json)
+struct PromptCaps {
+    image: bool,
+    audio: bool,
+    @std.Json(rename: "embeddedContext") embedded_context: bool,
+}
+
+@derive(std.Json)
+struct McpCaps {
+    http: bool,
+    sse: bool,
+}
+
+@derive(std.Json)
+struct SessionCaps {
+    @std.Json(omit_empty: true) list: Option<Empty> = Option.None,
+    @std.Json(omit_empty: true) resume: Option<Empty> = Option.None,
+    @std.Json(omit_empty: true) close: Option<Empty> = Option.None,
+    @std.Json(omit_empty: true) delete: Option<Empty> = Option.None,
+}
+
+@derive(std.Json)
+struct AgentCaps {
+    @std.Json(rename: "loadSession") load_session: bool,
+    @std.Json(rename: "promptCapabilities") prompt_capabilities: PromptCaps,
+    @std.Json(rename: "mcpCapabilities") mcp_capabilities: McpCaps,
+    @std.Json(rename: "sessionCapabilities") session_capabilities: SessionCaps,
+}
+
+@derive(std.Json)
+struct InitializeResult {
+    @std.Json(rename: "protocolVersion") protocol_version: u64,
+    @std.Json(rename: "agentCapabilities") agent_capabilities: AgentCaps,
+    @std.Json(rename: "agentInfo") agent_info: ImplInfo,
+    @std.Json(rename: "authMethods") auth_methods: Vec<Empty>,
+}
+
+fn initialize_result_json() -> str {
+    let caps: AgentCaps = AgentCaps {
+        load_session: true,
+        prompt_capabilities: PromptCaps { image: false, audio: false, embedded_context: true },
+        mcp_capabilities: McpCaps { http: false, sse: false },
+        session_capabilities: SessionCaps { list: Option.Some(Empty {}), resume: Option.Some(Empty {}), close: Option.Some(Empty {}), delete: Option.Some(Empty {}) },
+    }
+    let result: InitializeResult = InitializeResult {
+        protocol_version: 1u64,
+        agent_capabilities: caps,
+        agent_info: ImplInfo { name: "vein".clone(), title: "Vein".clone(), version: VERSION.clone() },
+        auth_methods: [],
+    }
+    std.json.encode<InitializeResult>(result)
+}
+
+@derive(std.Json)
+struct SessionModeInfo {
+    id: str,
+    name: str,
+    @std.Json(omit_empty: true) description: str = "",
+}
+
+@derive(std.Json)
+struct SessionModeState {
+    @std.Json(rename: "currentModeId") current_mode_id: str,
+    @std.Json(rename: "availableModes") available_modes: Vec<SessionModeInfo>,
+}
+
+fn modes_for(mode: str) -> SessionModeState {
+    let current: str = if mode == "plan" { "plan".clone() } else { "build".clone() }
+    SessionModeState {
+        current_mode_id: current,
+        available_modes: [
+            SessionModeInfo { id: "build".clone(), name: "Build".clone(), description: "Read, edit, write and run commands".clone() },
+            SessionModeInfo { id: "plan".clone(), name: "Plan".clone(), description: "Read-only exploration and planning".clone() },
+        ],
+    }
+}
+
+@derive(std.Json)
+struct ConfigValueOption {
+    value: str,
+    name: str,
+}
+
+@derive(std.Json)
+struct ConfigSelect {
+    @std.Json(rename: "type") kind: str,
+    id: str,
+    name: str,
+    @std.Json(omit_empty: true) description: str = "",
+    @std.Json(omit_empty: true) category: str = "",
+    @std.Json(rename: "currentValue") current_value: str,
+    options: Vec<ConfigValueOption>,
+}
+
+fn model_config_options(cfg: Config, current_model: str) -> Vec<ConfigSelect> {
+    let list: Vec<ModelEntry> = catalog_models(cfg.clone())
+    if !current_model.is_empty() && !(list.any { m => m.id == current_model }) {
+        list.push(ModelEntry { id: current_model.clone(), name: current_model.clone() })
+    }
+    if list.len() == 0u64 { return [] }
+    let opts: Vec<ConfigValueOption> = []
+    for m in list {
+        opts.push(ConfigValueOption { value: m.id.clone(), name: if m.name.is_empty() { m.id.clone() } else { m.name.clone() } })
+    }
+    [ConfigSelect {
+        kind: "select".clone(),
+        id: "model".clone(),
+        name: "Model".clone(),
+        description: "Model used for this session".clone(),
+        category: "model".clone(),
+        current_value: current_model.clone(),
+        options: opts,
+    }]
+}
+
+@derive(std.Json)
+struct NewSessionResult {
+    @std.Json(rename: "sessionId") session_id: str,
+    modes: SessionModeState,
+    @std.Json(rename: "configOptions") config_options: Vec<ConfigSelect>,
+}
+
+@derive(std.Json)
+struct PromptResult {
+    @std.Json(rename: "stopReason") stop_reason: str,
+}
+
+@derive(std.Json)
+struct ConfigSetResult {
+    @std.Json(rename: "configOptions") config_options: Vec<ConfigSelect>,
+}
+
+@derive(std.Json)
+struct SessionInfoOut {
+    @std.Json(rename: "sessionId") session_id: str,
+    cwd: str,
+    @std.Json(omit_empty: true) title: str = "",
+    @std.Json(omit_empty: true, rename: "updatedAt") updated_at: str = "",
+}
+
+@derive(std.Json)
+struct SessionListResult {
+    sessions: Vec<SessionInfoOut>,
+    @std.Json(omit_empty: true, rename: "nextCursor") next_cursor: str = "",
+}
+
+// ---------- ACP request parameter shapes ----------
+
+@derive(std.Json)
+struct NewSessionParams {
+    cwd: str,
+    @std.Json(rename: "additionalDirectories") additional_directories: Option<Vec<str>> = Option.None,
+    @std.Json(rename: "mcpServers") mcp_servers: Option<Vec<std.json.Value>> = Option.None,
+}
+
+@derive(std.Json)
+struct LoadSessionParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    cwd: str,
+    @std.Json(rename: "additionalDirectories") additional_directories: Option<Vec<str>> = Option.None,
+    @std.Json(rename: "mcpServers") mcp_servers: Option<Vec<std.json.Value>> = Option.None,
+}
+
+@derive(std.Json)
+struct SessionIdParams {
+    @std.Json(rename: "sessionId") session_id: str,
+}
+
+@derive(std.Json)
+struct ListSessionsParams {
+    cwd: Option<str> = Option.None,
+    cursor: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct SetModeParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    @std.Json(rename: "modeId") mode_id: str,
+}
+
+@derive(std.Json)
+struct SetConfigParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    @std.Json(rename: "configId") config_id: str,
+    value: Option<std.json.Value> = Option.None,
+    @std.Json(rename: "type") kind: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct ResourceBlock {
+    uri: Option<str> = Option.None,
+    text: Option<str> = Option.None,
+    blob: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct ContentBlock {
+    @std.Json(rename: "type") kind: str = "",
+    text: Option<str> = Option.None,
+    uri: Option<str> = Option.None,
+    name: Option<str> = Option.None,
+    resource: Option<ResourceBlock> = Option.None,
+}
+
+@derive(std.Json)
+struct PromptParams {
+    @std.Json(rename: "sessionId") session_id: str,
+    prompt: Vec<ContentBlock>,
+}
+
+@derive(std.Json)
+struct CancelParams {
+    @std.Json(rename: "sessionId") session_id: str,
+}
+
+fn prompt_text(blocks: Vec<ContentBlock>) -> str {
+    let out: str = ""
+    for b in blocks {
+        let piece: str = ""
+        if b.kind == "text" {
+            piece = b.text.clone() ?? ""
+        } else if b.kind == "resource" {
+            if b.resource is .Some(r) {
+                if r.text is .Some(t) {
+                    let uri: str = r.uri.clone() ?? ""
+                    piece = "<resource uri=\"$uri\">\n$t\n</resource>"
+                } else {
+                    piece = "[binary resource omitted]".clone()
+                }
+            }
+        } else if b.kind == "resource_link" {
+            let uri: str = b.uri.clone() ?? ""
+            let name: str = b.name.clone() ?? uri.clone()
+            piece = "[resource: $name ($uri)]"
+        }
+        if !piece.is_empty() {
+            if !out.is_empty() { out.push("\n") }
+            out.push(piece)
+        }
+    }
+    out
+}
+
+fn decode_params<T: std.Json>(raw: str) -> Result<T, str> {
+    let text: str = if raw.trim().is_empty() { "{}" } else { raw }
+    try {
+        .Ok(std.json.decode<T>(text)?)
+    } catch {
+        e => .Err("invalid params: ${e.format()}"),
+    }
+}
+
+fn map_stop_reason(stop: str) -> str {
+    if stop == "max_tokens" { return "max_tokens" }
+    if stop == "max_turn_requests" { return "max_turn_requests" }
+    if stop == "refusal" { return "refusal" }
+    if stop == "cancelled" { return "cancelled" }
+    "end_turn"
+}
+
+// ---------- Raw update helpers ----------
+
+@derive(std.Json)
+struct UpdateParamsRaw {
+    @std.Json(rename: "sessionId") session_id: str,
+    @std.Json(raw: true) update: str,
+}
+
+fn send_update(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, session_id: str, update_json: str) needs { std.sys.Stdio } {
+    let params: UpdateParamsRaw = UpdateParamsRaw { session_id: session_id.clone(), update: update_json.clone() }
+    let _ = send_line(out_lock, encode_notification("session/update", std.json.encode<UpdateParamsRaw>(params)))
+}
+
+@derive(std.Json)
+struct ReplayText {
+    @std.Json(rename: "type") kind: str,
+    text: str,
+}
+
+@derive(std.Json)
+struct ReplayChunkUpdate {
+    @std.Json(rename: "sessionUpdate") session_update: str,
+    content: ReplayText,
+}
+
+fn replay_text(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, session_id: str, update_kind: str, text: str) needs { std.sys.Stdio } {
+    let update: ReplayChunkUpdate = ReplayChunkUpdate {
+        session_update: update_kind.clone(),
+        content: ReplayText { kind: "text".clone(), text: text.clone() },
+    }
+    send_update(out_lock, session_id, std.json.encode<ReplayChunkUpdate>(update))
+}
+
+// ---------- Registry ----------
+//
+// `sessions` holds only plain data so the prelude Map can store it. Active turn handles live in
+// `active` because CancelSource and Shared are linear and Map requires Discard values.
+
+struct ActiveJob {
+    session_id: str,
+    cancel: std.tasks.CancelSource,
+    ui: std.sync.Shared<std.sync.Mutex<UiState>>,
+}
+
+struct Registry {
+    sessions: Map<str, StoredSession>,
+    active: Vec<Option<ActiveJob>>,
+}
+
+fn new_registry() -> Registry {
+    let active: Vec<Option<ActiveJob>> = []
+    Registry { sessions: Map.new<str, StoredSession>(), active }
+}
+
+fn release_handle(move registry: std.sync.Shared<std.sync.Mutex<Registry>>) {
+    std.sync.Shared.release_mutex_with<Registry>(move registry, |move reg| {
+        for entry in move reg.active {
+            match move entry {
+                .Some(job) => close_job(job),
+                .None => (),
+            }
+        }
+    })
+}
+
+fn close_job(move job: ActiveJob) {
+    let ActiveJob { session_id, cancel, ui } = job
+    let _ = session_id
+    std.tasks.CancelSource.close(move cancel)
+    release_ui_state(move ui)
+}
+
+/// Removes and closes every active handle for `session_id` inside a locked registry.
+fn drop_active_jobs(mut reg: Registry, session_id: str) {
+    let old: Vec<Option<ActiveJob>> = move reg.active
+    let kept: Vec<Option<ActiveJob>> = []
+    for entry in move old {
+        match move entry {
+            .Some(job) => {
+                if job.session_id == session_id {
+                    close_job(move job)
+                } else {
+                    kept.push(Option.Some(job))
+                }
+            },
+            .None => kept.push(Option.None),
+        }
+    }
+    reg.active = kept
+}
+
+fn registry_session_data(registry: view std.sync.Shared<std.sync.Mutex<Registry>>, id: str) -> Option<StoredSession> {
+    std.sync.Shared.with_mutex<Registry, Option<StoredSession>>(registry, { reg =>
+        match reg.sessions.get_view(id.clone()) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        }
+    })
+}
+
+fn registry_is_active(registry: view std.sync.Shared<std.sync.Mutex<Registry>>, id: str) -> bool {
+    std.sync.Shared.with_mutex<Registry, bool>(registry, { reg =>
+        let hit: bool = false
+        for entry in reg.active {
+            if entry is .Some(job) {
+                if job.session_id == id { hit = true }
+            }
+        }
+        hit
+    })
+}
+
+fn cancel_session_in_registry(registry: view std.sync.Shared<std.sync.Mutex<Registry>>, id: str) {
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        for entry in reg.active {
+            if entry is .Some(job) {
+                if job.session_id == id { job.cancel.cancel() }
+            }
+        }
+    })
+}
+
+fn remove_active_in_registry(registry: view std.sync.Shared<std.sync.Mutex<Registry>>, id: str) {
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        cancel_all_in(mut reg, id.clone())
+        drop_active_jobs(mut reg, id.clone())
+    })
+}
+
+fn cancel_all_in(mut reg: Registry, id: str) {
+    for entry in reg.active {
+        if entry is .Some(job) {
+            if job.session_id == id { job.cancel.cancel() }
+        }
+    }
+}
+
+fn cancel_all_sessions(registry: view std.sync.Shared<std.sync.Mutex<Registry>>) {
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        for entry in reg.active {
+            if entry is .Some(job) { job.cancel.cancel() }
+        }
+    })
+}
+
+fn register_active(registry: view std.sync.Shared<std.sync.Mutex<Registry>>, move job: ActiveJob) {
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        reg.active.push(Option.Some(job))
+    })
+}
+
+// ---------- Line reader and writer ----------
+
+const ACP_MAX_LINE_BYTES: u64 = 16_777_216u64;
+
+struct LineReader {
+    buf: std.bytes.Bytes,
+    start: u64,
+    eof: bool,
+}
+
+fn new_line_reader() -> LineReader {
+    LineReader { buf: std.bytes.Bytes.new(), start: 0u64, eof: false }
+}
+
+fn LineReader.next_line(mut r: LineReader) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        let view: [u8] = r.buf.view_of()
+        let nl: u64 = std.bytes.find_byte(view, r.start, view.len(), 10u8)
+        if nl < view.len() {
+            let raw: str = try { std.text.from_utf8_slice(view[r.start..nl])? } catch { std.Malformed { .. } => return .Some("{".clone()) }
+            let line: str = if raw.ends_with("\r") { raw[0u64..raw.len - 1u64].clone() } else { raw }
+            r.start = nl + 1u64
+            if r.start >= r.buf.len() {
+                r.buf.clear()
+                r.start = 0u64
+            }
+            return .Some(line)
+        }
+        if r.eof {
+            if r.start < r.buf.len() {
+                let rest: [u8] = r.buf.view_of()
+                let raw: str = try { std.text.from_utf8_slice(rest[r.start..r.buf.len()])? } catch { std.Malformed { .. } => return .Some("{".clone()) }
+                let line: str = if raw.ends_with("\r") { raw[0u64..raw.len - 1u64].clone() } else { raw }
+                r.start = r.buf.len()
+                return .Some(line)
+            }
+            return .None
+        }
+        if r.buf.len() - r.start > ACP_MAX_LINE_BYTES {
+            r.buf.clear()
+            r.start = 0u64
+            return .Some("{".clone())
+        }
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut r.buf, 65_536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { r.eof = true }
+        if r.start > 1_048_576u64 && r.start < r.buf.len() {
+            let keep: std.bytes.Bytes = std.bytes.Bytes.new()
+            keep.push_bytes(r.buf.view_of()[r.start..r.buf.len()])
+            r.buf = keep
+            r.start = 0u64
+        }
+    }
+}
+
+// ---------- Prompt job ----------
+
+fn prompt_job(move registry: std.sync.Shared<std.sync.Mutex<Registry>>, move ui: Ui, move src: std.tasks.CancelSource, req_id: str, session_id: str, cwd: str, cfg: Config, rm: ResolvedModel, key: str, bearer: bool, sessions_dir: str, mode: str, history: Vec<Message>, user_text: str, title_hint: str)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let outcome: TurnOutcome = {
+        let tok: std.tasks.CancelToken = src.token()
+        run_turn(ui, cfg.clone(), rm.clone(), key.clone(), bearer, cwd.clone(), mode.clone(), history, user_text.clone(), tok)
+    }
+    let window: u64 = cfg.context_window
+    let used: u64 = std.num.min<u64>(outcome.context_tokens, window)
+    ui.usage(used, window)
+
+    let now: i64 = now_epoch_secs()
+    let saved: Option<StoredSession> = std.sync.Shared.with_mutex<Registry, Option<StoredSession>>(registry, { mut reg =>
+        cancel_all_in(mut reg, session_id.clone())
+        drop_active_jobs(mut reg, session_id.clone())
+        match reg.sessions.shift_remove(session_id.clone()) {
+            .Some(rec) => {
+                let d: StoredSession = rec
+                d.messages = outcome.history.clone()
+                d.updated_at = now
+                if d.title.is_empty() || d.title == "New session" {
+                    d.title = make_title(title_hint.clone())
+                }
+                if !rm.id.is_empty() { d.model = rm.id.clone() }
+                if !mode.is_empty() { d.mode = mode.clone() }
+                d.usage = d.usage.add(outcome.usage.clone())
+                let out: StoredSession = d.clone()
+                let _ = reg.sessions.insert(session_id.clone(), d)
+                .Some(out)
+            },
+            .None => .None,
+        }
+    })
+    if saved is .Some(sess) {
+        match save_session_in(sessions_dir.clone(), sess) {
+            .Err(err) => std.sys.Stdio.eprintln("vein acp: $err"),
+            .Ok(_) => (),
+        }
+    }
+
+    let response: str = if outcome.stop_reason == "error" {
+        let msg: str = outcome.error ?? "turn failed"
+        encode_error(req_id.clone(), -32603, msg)
+    } else {
+        let result: PromptResult = PromptResult { stop_reason: map_stop_reason(outcome.stop_reason.clone()) }
+        encode_result(req_id.clone(), std.json.encode<PromptResult>(result))
+    }
+    send_line(ui.out_lock, response)
+    ui.close()
+    std.tasks.CancelSource.close(move src)
+    release_handle(move registry)
+}
+
+// ---------- Request handlers ----------
+
+fn send_err(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, code: i32, message: str) needs { std.sys.Stdio } {
+    send_line(out_lock, encode_error(id.clone(), code, message.clone()))
+}
+
+fn session_mode_or_build(mode: str) -> str {
+    if mode == "plan" { "plan".clone() } else { "build".clone() }
+}
+
+fn handle_new_session(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process }
+{
+    let parsed: Result<NewSessionParams, str> = decode_params<NewSessionParams>(params_raw)
+    let params: NewSessionParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    if !params.cwd.starts_with("/") {
+        send_err(out_lock, id, -32602, "cwd must be an absolute path".clone())
+        return
+    }
+    let cfg: Config = load_config(params.cwd.clone())
+    let mode: str = session_mode_or_build(cfg.mode.clone())
+    let now: i64 = now_epoch_secs()
+    let base_id: str = new_session_id()
+    let session_id: str = base_id.clone()
+    let n: u64 = 0u64
+    let free: bool = false
+    while !free {
+        let taken: bool = registry_session_data(registry, session_id.clone()).is_some() || (std.sys.Fs.exists(session_path_in(sessions_dir(), session_id.clone())) ?? false)
+        if taken {
+            n += 1u64
+            session_id = "${base_id}_$n"
+        } else {
+            free = true
+        }
+    }
+    let sess: StoredSession = StoredSession {
+        id: session_id.clone(),
+        cwd: params.cwd.clone(),
+        title: "New session".clone(),
+        created_at: now,
+        updated_at: now,
+        model: cfg.model.clone(),
+        mode: mode.clone(),
+        origin: "acp".clone(),
+        messages: [],
+        usage: Usage {},
+    }
+    match save_session(sess.clone()) {
+        .Err(err) => std.sys.Stdio.eprintln("vein acp: $err"),
+        .Ok(_) => (),
+    }
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        let _ = reg.sessions.insert(session_id.clone(), sess.clone())
+        ()
+    })
+    let result: NewSessionResult = NewSessionResult {
+        session_id: session_id.clone(),
+        modes: modes_for(mode.clone()),
+        config_options: model_config_options(cfg, sess.model.clone()),
+    }
+    let _ = send_line(out_lock, encode_result(id, std.json.encode<NewSessionResult>(result)))
+}
+
+fn handle_load_session(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>, replay: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let parsed: Result<LoadSessionParams, str> = decode_params<LoadSessionParams>(params_raw)
+    let params: LoadSessionParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    if !safe_session_id(params.session_id.clone()) {
+        send_err(out_lock, id, -32602, "invalid session id".clone())
+        return
+    }
+    let sess_opt: Option<StoredSession> = registry_session_data(registry, params.session_id.clone())
+    if sess_opt.is_none() {
+        sess_opt = load_session(params.session_id.clone())
+    }
+    let .Some(s) = sess_opt else {
+        send_err(out_lock, id, -32602, "unknown session: ${params.session_id}".clone())
+        return
+    }
+    if registry_session_data(registry, s.id.clone()).is_none() {
+        std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+            let _ = reg.sessions.insert(s.id.clone(), s.clone())
+            ()
+        })
+    }
+    if replay {
+        for m in s.messages {
+            if m.role == ROLE_USER {
+                if !m.content.is_empty() { replay_text(out_lock, s.id.clone(), "user_message_chunk", m.content.clone()) }
+            } else if m.role == ROLE_ASSISTANT {
+                if !m.content.is_empty() { replay_text(out_lock, s.id.clone(), "agent_message_chunk", m.content.clone()) }
+            }
+        }
+    }
+    let cwd: str = if params.cwd.is_empty() { s.cwd.clone() } else { params.cwd.clone() }
+    let cfg: Config = load_config(cwd)
+    let result: NewSessionResult = NewSessionResult {
+        session_id: s.id.clone(),
+        modes: modes_for(s.mode.clone()),
+        config_options: model_config_options(cfg, s.model.clone()),
+    }
+    let _ = send_line(out_lock, encode_result(id, std.json.encode<NewSessionResult>(result)))
+}
+
+fn handle_list_sessions(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let parsed: Result<ListSessionsParams, str> = decode_params<ListSessionsParams>(params_raw)
+    let params: ListSessionsParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    let disk: Vec<StoredSession> = list_sessions()
+    let infos: Vec<SessionInfoOut> = []
+    for s in disk {
+        if params.cwd is .Some(want) {
+            if s.cwd != want { continue }
+        }
+        infos.push(SessionInfoOut {
+            session_id: s.id.clone(),
+            cwd: s.cwd.clone(),
+            title: s.title.clone(),
+            updated_at: iso8601_utc(s.updated_at),
+        })
+        if infos.len() >= 200u64 { break }
+    }
+    let result: SessionListResult = SessionListResult { sessions: infos, next_cursor: "" }
+    let _ = send_line(out_lock, encode_result(id, std.json.encode<SessionListResult>(result)))
+}
+
+fn handle_close_session(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>, delete_file: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let parsed: Result<SessionIdParams, str> = decode_params<SessionIdParams>(params_raw)
+    let params: SessionIdParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    remove_active_in_registry(registry, params.session_id.clone())
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        let _ = reg.sessions.shift_remove(params.session_id.clone())
+        ()
+    })
+    if delete_file {
+        let _ = delete_session(params.session_id.clone())
+    }
+    let _ = send_line(out_lock, encode_result(id, "{}".clone()))
+}
+
+fn handle_set_mode(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let parsed: Result<SetModeParams, str> = decode_params<SetModeParams>(params_raw)
+    let params: SetModeParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    if params.mode_id != "build" && params.mode_id != "plan" {
+        send_err(out_lock, id, -32602, "modeId must be build or plan".clone())
+        return
+    }
+    let s_opt: Option<StoredSession> = registry_session_data(registry, params.session_id.clone())
+    if s_opt.is_none() { s_opt = load_session(params.session_id.clone()) }
+    let .Some(s0) = s_opt else {
+        send_err(out_lock, id, -32602, "unknown session: ${params.session_id}".clone())
+        return
+    }
+    let s: StoredSession = s0
+    s.mode = params.mode_id.clone()
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        let _ = reg.sessions.insert(params.session_id.clone(), s.clone())
+        ()
+    })
+    let _ = save_session(s)
+    let _ = send_line(out_lock, encode_result(id, "{}".clone()))
+}
+
+fn handle_set_config(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let parsed: Result<SetConfigParams, str> = decode_params<SetConfigParams>(params_raw)
+    let params: SetConfigParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    if params.config_id != "model" {
+        send_err(out_lock, id, -32602, "unknown config option: ${params.config_id}".clone())
+        return
+    }
+    let .Some(v) = params.value else {
+        send_err(out_lock, id, -32602, "value is required".clone())
+        return
+    }
+    let .Some(model_id) = v.as_str() else {
+        send_err(out_lock, id, -32602, "model value must be a string".clone())
+        return
+    }
+    let .Some(s0) = registry_session_data(registry, params.session_id.clone()) else {
+        send_err(out_lock, id, -32602, "unknown session: ${params.session_id}".clone())
+        return
+    }
+    let cfg: Config = load_config(s0.cwd.clone())
+    match resolve_model(cfg.clone(), model_id.clone()) {
+        .Err(f) => { send_err(out_lock, id, -32602, f.message.clone()); return },
+        .Ok(_) => (),
+    }
+    let s: StoredSession = s0
+    s.model = model_id.clone()
+    std.sync.Shared.with_mutex<Registry, ()>(registry, { mut reg =>
+        let _ = reg.sessions.insert(params.session_id.clone(), s.clone())
+        ()
+    })
+    match save_session(s.clone()) {
+        .Err(err) => { send_err(out_lock, id, -32603, err); return },
+        .Ok(_) => (),
+    }
+    let result: ConfigSetResult = ConfigSetResult { config_options: model_config_options(cfg, model_id.clone()) }
+    let _ = send_line(out_lock, encode_result(id, std.json.encode<ConfigSetResult>(result)))
+}
+
+// ---------- Prompt queue and workers ----------
+
+struct PromptPayload {
+    ui: Ui,
+    src: std.tasks.CancelSource,
+    req_id: str,
+    session_id: str,
+    cwd: str,
+    cfg: Config,
+    rm: ResolvedModel,
+    key: str,
+    bearer: bool,
+    sessions_dir: str,
+    mode: str,
+    history: Vec<Message>,
+    title_hint: str,
+    user_text: str,
+}
+
+struct JobQueue {
+    jobs: Vec<Option<PromptPayload>>,
+    closed: bool,
+}
+
+fn drop_payload(move p: PromptPayload) {
+    let PromptPayload { ui, src, req_id, session_id, cwd, cfg, rm, key, bearer, sessions_dir, mode, history, title_hint, user_text } = p
+    let _ = req_id
+    let _ = session_id
+    let _ = cwd
+    let _ = cfg
+    let _ = rm
+    let _ = key
+    let _ = bearer
+    let _ = sessions_dir
+    let _ = mode
+    let _ = history
+    let _ = title_hint
+    let _ = user_text
+    std.tasks.CancelSource.close(move src)
+    ui.close()
+}
+
+fn release_queue(move queue: std.sync.Shared<std.sync.Mutex<JobQueue>>) {
+    std.sync.Shared.release_mutex_with<JobQueue>(move queue, |move q| {
+        for entry in move q.jobs {
+            match move entry {
+                .Some(p) => drop_payload(move p),
+                .None => (),
+            }
+        }
+    })
+}
+
+fn enqueue_job(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>, move payload: PromptPayload) {
+    std.sync.Shared.with_mutex<JobQueue, ()>(queue, { mut q =>
+        q.jobs.push(Option.Some(payload))
+    })
+}
+
+fn close_queue(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>) {
+    std.sync.Shared.with_mutex<JobQueue, ()>(queue, { mut q => q.closed = true })
+}
+
+fn queue_is_closed(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>) -> bool {
+    std.sync.Shared.with_mutex<JobQueue, bool>(queue, { q => q.closed })
+}
+
+fn take_next_job(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>) -> Option<PromptPayload> {
+    std.sync.Shared.with_mutex<JobQueue, Option<PromptPayload>>(queue, { mut q =>
+        for i in 0..q.jobs.len() {
+            if q.jobs[i] is .Some(_) {
+                let entry: Option<PromptPayload> = std.mem.replace<Option<PromptPayload>>(mut q.jobs[i], Option.None)
+                match move entry {
+                    .Some(p) => return Option.Some(p),
+                    .None => (),
+                }
+            }
+        }
+        Option.None
+    })
+}
+
+fn worker_loop(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>, registry: view std.sync.Shared<std.sync.Mutex<Registry>>)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    // http.Tls is not shareable, so every worker provides its own TLS layer.
+    provide { http.tls.Live } {
+        worker_loop_inner(queue, registry)
+    }
+}
+
+fn worker_loop_inner(queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>, registry: view std.sync.Shared<std.sync.Mutex<Registry>>)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    loop {
+        let job: Option<PromptPayload> = take_next_job(queue)
+        match move job {
+            .Some(p) => {
+                let PromptPayload { ui, src, req_id, session_id, cwd, cfg, rm, key, bearer, sessions_dir, mode, history, title_hint, user_text } = p
+                prompt_job(registry.share(), ui, src, req_id, session_id, cwd, cfg, rm, key, bearer, sessions_dir, mode, history, user_text, title_hint)
+            },
+            .None => {
+                if queue_is_closed(queue) { break }
+                try { std.tasks.sleep(std.time.millis(3i64))? } catch { std.tasks.Cancelled { .. } => break }
+            },
+        }
+    }
+}
+
+fn handle_prompt(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>, next_id: view std.sync.Shared<std.sync.Atomic<u64>>, queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    let parsed: Result<PromptParams, str> = decode_params<PromptParams>(params_raw)
+    let params: PromptParams = match parsed {
+        .Ok(v) => v,
+        .Err(e) => { send_err(out_lock, id, -32602, e); return },
+    }
+    let user_text: str = prompt_text(params.prompt)
+    if user_text.trim().is_empty() {
+        send_err(out_lock, id, -32602, "prompt has no usable text content".clone())
+        return
+    }
+    let sid: str = params.session_id.clone()
+    let .Some(data) = registry_session_data(registry, sid.clone()) else {
+        send_err(out_lock, id, -32602, "unknown session: $sid".clone())
+        return
+    }
+    if registry_is_active(registry, sid.clone()) {
+        send_err(out_lock, id, -32603, "session is busy with another prompt".clone())
+        return
+    }
+    let cfg: Config = load_config(data.cwd.clone())
+    let model_id: str = if data.model.is_empty() { cfg.model.clone() } else { data.model.clone() }
+    let mode: str = session_mode_or_build(data.mode.clone())
+    let base: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(next_id, { at =>
+        at.fetch_add(1_000_000u64, std.sync.Ordering.Relaxed)
+    })
+    let ui: Ui = new_acp_ui(sid.clone(), data.cwd.clone(), base, out_lock.share())
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let job: ActiveJob = ActiveJob { session_id: sid.clone(), cancel: src.share(), ui: ui.share_state() }
+    register_active(registry, move job)
+    let rm: ResolvedModel = match resolve_model(cfg.clone(), model_id.clone()) {
+        .Ok(v) => v,
+        .Err(f) => {
+            cancel_session_in_registry(registry, sid.clone())
+            remove_active_in_registry(registry, sid.clone())
+            ui.close()
+            std.tasks.CancelSource.close(move src)
+            send_err(out_lock, id, -32603, f.message.clone())
+            return
+        },
+    }
+    let (key, bearer): (str, bool) = match resolve_credentials(rm.clone()) {
+        .Ok(v) => v,
+        .Err(f) => {
+            remove_active_in_registry(registry, sid.clone())
+            ui.close()
+            std.tasks.CancelSource.close(move src)
+            send_err(out_lock, id, -32603, f.message.clone())
+            return
+        },
+    }
+    let sdir: str = sessions_dir()
+    let payload: PromptPayload = PromptPayload {
+        ui,
+        src,
+        req_id: id.clone(),
+        session_id: sid.clone(),
+        cwd: data.cwd.clone(),
+        cfg,
+        rm,
+        key,
+        bearer,
+        sessions_dir: sdir,
+        mode,
+        history: data.messages.clone(),
+        title_hint: user_text.clone(),
+        user_text,
+    }
+    enqueue_job(queue, payload)
+}
+
+fn handle_notification(method: str, params_raw: str, registry: view std.sync.Shared<std.sync.Mutex<Registry>>) {
+    if method == "session/cancel" {
+        let parsed: Result<CancelParams, str> = decode_params<CancelParams>(params_raw)
+        if parsed is .Ok(p) {
+            cancel_session_in_registry(registry, p.session_id.clone())
+        }
+    }
+}
+
+fn handle_line(line: str, out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, registry: view std.sync.Shared<std.sync.Mutex<Registry>>, next_id: view std.sync.Shared<std.sync.Atomic<u64>>, queue: view std.sync.Shared<std.sync.Mutex<JobQueue>>)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    let parsed: Result<Envelope, std.json.Bad> = parse_envelope(line.clone())
+    let env: Envelope = match parsed {
+        .Ok(v) => v,
+        .Err(_) => {
+            send_err(out_lock, "null".clone(), -32700, "parse error".clone())
+            return
+        },
+    }
+    if env.method.is_empty() {
+        if !env.id.is_empty() {
+            std.sync.Shared.with_mutex<Registry, ()>(registry, { reg =>
+                for entry in reg.active {
+                    if entry is .Some(job) {
+                        deliver_to_ui(job.ui, line.clone())
+                    }
+                }
+            })
+        }
+        return
+    }
+    let method: str = env.method.clone()
+    let id: str = env.id.clone()
+    if id.is_empty() {
+        handle_notification(method, env.params.clone(), registry)
+        return
+    }
+    if method == "initialize" {
+        send_line(out_lock, encode_result(id, initialize_result_json()))
+        return
+    }
+    if method == "session/new" {
+        handle_new_session(out_lock, id, env.params.clone(), registry)
+        return
+    }
+    if method == "session/load" {
+        handle_load_session(out_lock, id, env.params.clone(), registry, true)
+        return
+    }
+    if method == "session/resume" {
+        handle_load_session(out_lock, id, env.params.clone(), registry, false)
+        return
+    }
+    if method == "session/list" {
+        handle_list_sessions(out_lock, id, env.params.clone())
+        return
+    }
+    if method == "session/close" {
+        handle_close_session(out_lock, id, env.params.clone(), registry, false)
+        return
+    }
+    if method == "session/delete" {
+        handle_close_session(out_lock, id, env.params.clone(), registry, true)
+        return
+    }
+    if method == "session/set_mode" {
+        handle_set_mode(out_lock, id, env.params.clone(), registry)
+        return
+    }
+    if method == "session/set_config_option" {
+        handle_set_config(out_lock, id, env.params.clone(), registry)
+        return
+    }
+    if method == "session/prompt" {
+        handle_prompt(out_lock, id, env.params.clone(), registry, next_id, queue)
+        return
+    }
+    send_err(out_lock, id, -32601, "method not found: $method".clone())
+}
+
+// ---------- Entry point ----------
+
+pub fn run_acp() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    let registry: std.sync.Shared<std.sync.Mutex<Registry>> = std.sync.Shared.new_mutex<Registry>(new_registry())
+    let queue: std.sync.Shared<std.sync.Mutex<JobQueue>> = std.sync.Shared.new_mutex<JobQueue>(JobQueue { jobs: [], closed: false })
+    let next_id: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1_000_000u64)
+    let out_lock: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0u64)
+    let reader: LineReader = new_line_reader()
+    let code: u8 = scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..8u64 {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { worker_loop(queue, registry) }
+            tasks.push_linear(move t)
+        }
+        let running: bool = true
+        while running {
+            match reader.next_line() {
+                .Some(line) => {
+                    let trimmed: str = line.trim().clone()
+                    if !trimmed.is_empty() {
+                        handle_line(trimmed, out_lock, registry, next_id, queue)
+                    }
+                },
+                .None => running = false,
+            }
+        }
+        cancel_all_sessions(registry)
+        close_queue(queue)
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+        0u8
+    }
+    release_queue(move queue)
+    release_handle(move registry)
+    std.sync.Shared.release_mutex(move out_lock)
+    std.sync.Shared.release_atomic(move next_id)
+    code
+}

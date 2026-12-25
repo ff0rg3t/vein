@@ -1,0 +1,1198 @@
+/// Full-screen terminal UI for vein. Graphite surfaces, one bordeaux accent taken from the logo,
+/// a continuous transcript gutter and a quiet sidebar for context and token savings.
+namespace vein
+
+// ---------- Palette (derived from the vein logo: graphite + bordeaux) ----------
+
+fn c_base() -> tui.Color { tui.Color.hex(0x111316u32) }
+fn c_sidebar() -> tui.Color { tui.Color.hex(0x17191Du32) }
+fn c_surface() -> tui.Color { tui.Color.hex(0x1D2025u32) }
+fn c_elevated() -> tui.Color { tui.Color.hex(0x25292Fu32) }
+fn c_border() -> tui.Color { tui.Color.hex(0x30343Au32) }
+fn c_border_strong() -> tui.Color { tui.Color.hex(0x474D56u32) }
+fn c_text() -> tui.Color { tui.Color.hex(0xF0F1F3u32) }
+fn c_secondary() -> tui.Color { tui.Color.hex(0xA1A7B0u32) }
+fn c_muted() -> tui.Color { tui.Color.hex(0x747C87u32) }
+fn c_vein() -> tui.Color { tui.Color.hex(0xE0202Cu32) }
+fn c_vein_mid() -> tui.Color { tui.Color.hex(0x9A1826u32) }
+fn c_vein_dim() -> tui.Color { tui.Color.hex(0x6E0F1Fu32) }
+fn c_vein_border() -> tui.Color { tui.Color.hex(0x7E1624u32) }
+fn c_ok() -> tui.Color { tui.Color.hex(0x78AC94u32) }
+fn c_err() -> tui.Color { tui.Color.hex(0xD77F81u32) }
+fn c_warn() -> tui.Color { tui.Color.hex(0xC9A86Au32) }
+
+// ---------- Transcript model ----------
+
+const LK_ASSISTANT: u8 = 0u8;
+const LK_USER: u8 = 1u8;
+const LK_THOUGHT: u8 = 2u8;
+const LK_TOOL_WAIT: u8 = 3u8;
+const LK_TOOL_RUN: u8 = 4u8;
+const LK_TOOL_OK: u8 = 5u8;
+const LK_TOOL_ERR: u8 = 6u8;
+const LK_ERROR: u8 = 7u8;
+const LK_META: u8 = 8u8;
+const LK_GAP: u8 = 9u8;
+
+@derive(Copy, std.Eq)
+enum TuiItemKind {
+    User,
+    Assistant,
+    Thought,
+    Tool,
+    Error,
+    Meta,
+}
+
+struct TuiItem {
+    kind: TuiItemKind,
+    text: str = "",
+    tool_id: str = "",
+    tool_title: str = "",
+    tool_kind: str = "",
+    tool_status: str = "",
+}
+
+struct TuiLine {
+    text: str,
+    kind: u8,
+    first: bool,
+}
+
+struct TuiState {
+    cfg: Config,
+    model_id: str,
+    mode: str,
+    cwd: str,
+    session: StoredSession,
+    input: tui.TextInputState,
+    running: bool,
+    items: Vec<TuiItem>,
+    lines: Vec<TuiLine>,
+    lines_version: u64,
+    lines_width: u64,
+    version: u64,
+    scroll_back: u64,
+    body_rows: u64,
+    merge_assistant: bool,
+    merge_thought: bool,
+    used: u64,
+    size: u64,
+    saved_chars: u64,
+    approval_visible: bool,
+    approval_id: u64,
+    approval_title: str,
+    approval_detail: str,
+    approval_kind: str,
+    last_cols: u16,
+    last_rows: u16,
+}
+
+fn safe(text: str) -> str {
+    if text.is_empty() { return "" }
+    if terminal.has_term_hazard(text.clone()) {
+        terminal.sanitize_visible(text.clone())
+    } else {
+        text.clone()
+    }
+}
+
+fn sanitize_block(text: str) -> str {
+    // Keep newlines/tabs for wrapped paragraphs; sanitize each line's control bytes.
+    if !(terminal.has_term_hazard(text.clone())) { return text.clone() }
+    let out: str = ""
+    let lines: Vec<str> = text.split("\n")
+    for i in 0..lines.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(terminal.sanitize_visible(lines[i].clone()))
+    }
+    out
+}
+
+fn new_tui_item(kind: TuiItemKind, text: str) -> TuiItem {
+    TuiItem { kind, text: sanitize_block(text), tool_id: "", tool_title: "", tool_kind: "", tool_status: "" }
+}
+
+fn transcript_from_session(sess: StoredSession) -> Vec<TuiItem> {
+    let items: Vec<TuiItem> = []
+    for m in sess.messages {
+        if m.role == ROLE_USER {
+            if !m.content.trim().is_empty() { items.push(new_tui_item(.User, m.content.clone())) }
+        } else if m.role == ROLE_ASSISTANT {
+            if !m.content.trim().is_empty() { items.push(new_tui_item(.Assistant, m.content.clone())) }
+            for tc in m.tool_calls {
+                items.push(TuiItem {
+                    kind: .Tool,
+                    text: "".clone(),
+                    tool_id: tc.id.clone(),
+                    tool_title: "${tc.name}".clone(),
+                    tool_kind: "other".clone(),
+                    tool_status: "completed".clone(),
+                })
+            }
+        }
+    }
+    items
+}
+
+fn append_wrapped(mut out: Vec<TuiLine>, text: str, kind: u8, width: u64, first_in: bool) -> bool {
+    let first: bool = first_in
+    let w: u64 = if width < 8u64 { 8u64 } else { width }
+    if text.is_empty() {
+        out.push(TuiLine { text: "".clone(), kind, first })
+        return false
+    }
+    let paras: Vec<str> = text.split("\n")
+    for pi in 0..paras.len() {
+        let para: str = paras[pi].clone()
+        let last_empty: bool = paras.len() > 1u64 && pi + 1u64 == paras.len() && para.is_empty()
+        if last_empty { continue }
+        if para.is_empty() {
+            out.push(TuiLine { text: "".clone(), kind, first })
+            first = false
+            continue
+        }
+        let start: u64 = 0u64
+        let guard: u64 = 0u64
+        while start < para.len && guard < 10_000u64 {
+            let br: ui.tokens.LineBreak = ui.tokens.wrap_break(para.clone(), start, para.len, w)
+            let end: u64 = std.num.min<u64>(br.end, para.len)
+            out.push(TuiLine { text: para[start..end].clone(), kind, first })
+            first = false
+            if br.next <= start { break }
+            start = br.next
+        }
+    }
+    first
+}
+
+fn tool_line_text(item: TuiItem) -> str {
+    let status: str = item.tool_status.clone()
+    let title: str = if item.tool_title.is_empty() { item.tool_kind.clone() } else { item.tool_title.clone() }
+    let extra: str = item.text.clone()
+    if status == "completed" {
+        if extra.is_empty() { title } else if extra.starts_with(title.clone()) { extra } else { "$title  ·  $extra" }
+    } else if status == "failed" {
+        if extra.is_empty() { "$title  ·  failed" } else { "$title  ·  $extra" }
+    } else if status == "in_progress" {
+        "$title  ·  running".clone()
+    } else {
+        "$title  ·  waiting".clone()
+    }
+}
+
+fn build_lines(items: Vec<TuiItem>, width: u64) -> Vec<TuiLine> {
+    let out: Vec<TuiLine> = []
+    let prev_meta: bool = false
+    for i in 0..items.len() {
+        let item: TuiItem = items[i].clone()
+        let cur_meta: bool = item.kind is .Meta
+        if i > 0u64 && !(cur_meta && prev_meta) {
+            out.push(TuiLine { text: "".clone(), kind: LK_GAP, first: false })
+        }
+        prev_meta = cur_meta
+        match item.kind {
+            .User => { let _ = append_wrapped(mut out, item.text.clone(), LK_USER, width, true) },
+            .Assistant => { let _ = append_wrapped(mut out, item.text.clone(), LK_ASSISTANT, width, true) },
+            .Thought => { let _ = append_wrapped(mut out, item.text.clone(), LK_THOUGHT, width, true) },
+            .Error => { let _ = append_wrapped(mut out, item.text.clone(), LK_ERROR, width, true) },
+            .Meta => { let _ = append_wrapped(mut out, item.text.clone(), LK_META, width, true) },
+            .Tool => {
+                let kind: u8 = if item.tool_status == "completed" {
+                    LK_TOOL_OK
+                } else if item.tool_status == "failed" {
+                    LK_TOOL_ERR
+                } else if item.tool_status == "in_progress" {
+                    LK_TOOL_RUN
+                } else {
+                    LK_TOOL_WAIT
+                }
+                let _ = append_wrapped(mut out, tool_line_text(item), kind, width, true)
+            },
+        }
+    }
+    out
+}
+
+// ---------- Event handling ----------
+
+fn reset_merge(mut s: TuiState) {
+    s.merge_assistant = false
+    s.merge_thought = false
+}
+
+fn append_chunk(mut s: TuiState, as_thought: bool, chunk: str) {
+    if chunk.is_empty() { return }
+    let clean: str = sanitize_block(chunk)
+    if as_thought {
+        s.merge_assistant = false
+        if s.merge_thought && s.items.len() > 0u64 && s.items[s.items.len() - 1u64].kind is .Thought {
+            let idx: u64 = s.items.len() - 1u64
+            let cur: TuiItem = s.items[idx].clone()
+            s.items[idx] = TuiItem { kind: .Thought, text: "${cur.text}$clean", tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() }
+        } else {
+            s.items.push(new_tui_item(.Thought, clean.clone()))
+            s.merge_thought = true
+        }
+    } else {
+        s.merge_thought = false
+        if s.merge_assistant && s.items.len() > 0u64 && s.items[s.items.len() - 1u64].kind is .Assistant {
+            let idx: u64 = s.items.len() - 1u64
+            let cur: TuiItem = s.items[idx].clone()
+            s.items[idx] = TuiItem { kind: .Assistant, text: "${cur.text}$clean", tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() }
+        } else {
+            s.items.push(new_tui_item(.Assistant, clean.clone()))
+            s.merge_assistant = true
+        }
+    }
+    s.version += 1u64
+}
+
+fn apply_tool_update(mut s: TuiState, ev: TuiEvent) {
+    let found: bool = false
+    for i in 0..s.items.len() {
+        if s.items[i].kind is .Tool && s.items[i].tool_id == ev.id {
+            let cur: TuiItem = s.items[i].clone()
+            let title: str = if ev.title.is_empty() { cur.tool_title.clone() } else { ev.title.clone() }
+            let tkind: str = if ev.tool_kind.is_empty() { cur.tool_kind.clone() } else { ev.tool_kind.clone() }
+            let text: str = if ev.kind == "tool_update" { ev.text.clone() } else { cur.text.clone() }
+            s.items[i] = TuiItem { kind: .Tool, text, tool_id: cur.tool_id.clone(), tool_title: title, tool_kind: tkind, tool_status: ev.status.clone() }
+            found = true
+            break
+        }
+    }
+    if !found && ev.kind == "tool_call" {
+        s.items.push(TuiItem {
+            kind: .Tool,
+            text: "".clone(),
+            tool_id: ev.id.clone(),
+            tool_title: ev.title.clone(),
+            tool_kind: ev.tool_kind.clone(),
+            tool_status: ev.status.clone(),
+        })
+    }
+    s.version += 1u64
+}
+
+fn apply_done(mut s: TuiState, ev: TuiEvent) {
+    s.running = false
+    s.merge_assistant = false
+    s.merge_thought = false
+    s.scroll_back = 0u64
+    let parsed: Option<StoredSession> = try { .Some(std.json.decode<StoredSession>(ev.old_text.clone())?) } catch { _ => .None }
+    if parsed is .Some(sess) {
+        s.session = sess
+        s.used = std.num.min<u64>(ev.context_tokens, s.session.usage.input_tokens + s.session.usage.input_tokens + 1u64)
+        if ev.size > 0u64 { s.size = ev.size }
+        if s.size == 0u64 { s.size = s.cfg.context_window }
+        if ev.context_tokens > 0u64 {
+            s.used = std.num.min<u64>(ev.context_tokens, if s.size == 0u64 { ev.context_tokens } else { s.size })
+        }
+    }
+    s.saved_chars += ev.saved_chars
+    if ev.status == "error" {
+        let msg: str = if ev.text.is_empty() { "turn failed" } else { ev.text.clone() }
+        s.items.push(new_tui_item(.Error, msg))
+    } else if ev.status == "cancelled" {
+        s.items.push(new_tui_item(.Meta, "Turn cancelled"))
+    } else if ev.status == "max_turn_requests" {
+        s.items.push(new_tui_item(.Meta, "Turn stopped at the model-call limit"))
+    }
+    s.version += 1u64
+}
+
+fn apply_tui_event(mut s: TuiState, ev: TuiEvent) {
+    if ev.kind == "text" {
+        append_chunk(mut s, false, ev.text.clone())
+    } else if ev.kind == "thought" {
+        append_chunk(mut s, true, ev.text.clone())
+    } else if ev.kind == "tool_call" || ev.kind == "tool_update" {
+        apply_tool_update(mut s, ev)
+        reset_merge(mut s)
+    } else if ev.kind == "usage" {
+        if ev.used > 0u64 { s.used = ev.used }
+        if ev.size > 0u64 { s.size = ev.size }
+    } else if ev.kind == "notice" {
+        if !ev.text.trim().is_empty() {
+            s.items.push(new_tui_item(.Meta, ev.text.clone()))
+            s.version += 1u64
+        }
+    } else if ev.kind == "approval" {
+        s.approval_visible = true
+        s.approval_id = parse_u64(ev.id.clone()) ?? 0u64
+        s.approval_title = safe(ev.title.clone())
+        s.approval_detail = sanitize_block(ev.text.clone())
+        s.approval_kind = ev.tool_kind.clone()
+    } else if ev.kind == "done" {
+        apply_done(mut s, ev)
+    }
+}
+
+fn tui_on_message(mut s: TuiState, ev: TuiEvent) -> tui.Action {
+    apply_tui_event(mut s, ev)
+    .Redraw
+}
+
+// ---------- Worker queue ----------
+
+struct TuiJob {
+    ui: Ui,
+    src: std.tasks.CancelSource,
+    session: StoredSession,
+    cfg: Config,
+    rm: ResolvedModel,
+    key: str,
+    bearer: bool,
+    cwd: str,
+    mode: str,
+    user_text: str,
+    sessions_dir: str,
+}
+
+struct TuiJobQueue {
+    jobs: Vec<Option<TuiJob>>,
+    closed: bool,
+}
+
+fn close_tui_job(move job: TuiJob) {
+    let TuiJob { ui, src, session, cfg, rm, key, bearer, cwd, mode, user_text, sessions_dir } = job
+    let _ = session
+    let _ = cfg
+    let _ = rm
+    let _ = key
+    let _ = bearer
+    let _ = cwd
+    let _ = mode
+    let _ = user_text
+    let _ = sessions_dir
+    ui.close()
+    std.tasks.CancelSource.close(move src)
+}
+
+fn release_tui_queue(move queue: std.sync.Shared<std.sync.Mutex<TuiJobQueue>>) {
+    std.sync.Shared.release_mutex_with<TuiJobQueue>(move queue, |move q| {
+        for entry in move q.jobs {
+            match move entry {
+                .Some(job) => close_tui_job(move job),
+                .None => (),
+            }
+        }
+    })
+}
+
+fn close_tui_queue(queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>) {
+    std.sync.Shared.with_mutex<TuiJobQueue, ()>(queue, { mut q => q.closed = true })
+}
+
+fn take_tui_job(queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>) -> Option<TuiJob> {
+    std.sync.Shared.with_mutex<TuiJobQueue, Option<TuiJob>>(queue, { mut q =>
+        for i in 0..q.jobs.len() {
+            if q.jobs[i] is .Some(_) {
+                let entry: Option<TuiJob> = std.mem.replace<Option<TuiJob>>(mut q.jobs[i], Option.None)
+                match move entry {
+                    .Some(j) => return Option.Some(j),
+                    .None => (),
+                }
+            }
+        }
+        Option.None
+    })
+}
+
+fn send_worker_event(tx: std.sync.Sink<TuiEvent>, waker: terminal.Waker, ev: TuiEvent) needs { terminal.TermWakeSys } {
+    let sink: std.sync.Sink<TuiEvent> = tx.share()
+    let item: TuiEvent = ev.clone()
+    match sink.send(move item) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    sink.release()
+    let _ = waker.wake()
+}
+
+fn worker_finish_job(mut s0: StoredSession, outcome: TurnOutcome, user_text: str, rm: ResolvedModel, mode: str, now: i64) -> StoredSession {
+    let s: StoredSession = s0.clone()
+    s.messages = outcome.history.clone()
+    s.updated_at = now
+    if s.title.is_empty() || s.title == "New session" {
+        s.title = make_title(user_text.clone())
+    }
+    if !rm.id.is_empty() { s.model = rm.id.clone() }
+    if !mode.is_empty() { s.mode = mode.clone() }
+    s.updated_at = now
+    s.usage = s.usage.add(outcome.usage.clone())
+    s
+}
+
+fn tui_worker_loop_inner(queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, tx_holder: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<TuiEvent>>>>, waker: terminal.Waker)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let taken: Option<std.sync.Sink<TuiEvent>> = std.sync.Shared.with_mutex<Option<std.sync.Sink<TuiEvent>>, Option<std.sync.Sink<TuiEvent>>>(tx_holder, { mut o =>
+        std.mem.replace<Option<std.sync.Sink<TuiEvent>>>(mut o, Option.None)
+    })
+    let .Some(tx0) = taken else { return }
+    let tx: std.sync.Sink<TuiEvent> = tx0
+    let running: bool = true
+    while running {
+        let job_opt: Option<TuiJob> = take_tui_job(queue)
+        match move job_opt {
+            .Some(job) => {
+                let TuiJob { ui, src, session, cfg, rm, key, bearer, cwd, mode, user_text, sessions_dir } = job
+                let outcome: TurnOutcome = {
+                    let tok: std.tasks.CancelToken = src.token()
+                    run_turn(ui, cfg.clone(), rm.clone(), key.clone(), bearer, cwd.clone(), mode.clone(), session.messages.clone(), user_text.clone(), tok)
+                }
+                let now: i64 = now_epoch_secs()
+                let updated: StoredSession = worker_finish_job(mut session, outcome.clone(), user_text.clone(), rm.clone(), mode.clone(), now)
+                let _ = save_session_in(sessions_dir.clone(), updated.clone())
+                let window: u64 = cfg.context_window
+                let used: u64 = std.num.min<u64>(outcome.context_tokens, window)
+                let ev: TuiEvent = TuiEvent {
+                    kind: "done".clone(),
+                    status: outcome.stop_reason.clone(),
+                    text: outcome.error.clone() ?? "",
+                    old_text: std.json.encode<StoredSession>(updated.clone()),
+                    used,
+                    size: window,
+                    input_tokens: outcome.usage.input_tokens,
+                    output_tokens: outcome.usage.output_tokens,
+                    cache_tokens: outcome.usage.cache_read_tokens,
+                    saved_chars: outcome.saved_chars,
+                    context_tokens: outcome.context_tokens,
+                }
+                send_worker_event(tx, waker, ev)
+                ui.close()
+                std.tasks.CancelSource.close(move src)
+            },
+            .None => {
+                let closed: bool = std.sync.Shared.with_mutex<TuiJobQueue, bool>(queue, { q => q.closed })
+                if closed { break }
+                try { std.tasks.sleep(std.time.millis(5i64))? } catch { std.tasks.Cancelled { .. } => break }
+            },
+        }
+    }
+    tx.release()
+}
+
+fn tui_worker_loop(queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, tx_holder: view std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<TuiEvent>>>>, waker: terminal.Waker)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys }
+{
+    provide { http.tls.Live } {
+        tui_worker_loop_inner(queue, tx_holder, waker)
+    }
+}
+
+// ---------- Commands and submission ----------
+
+fn append_meta(mut s: TuiState, text: str) {
+    s.items.push(new_tui_item(.Meta, text))
+    s.version += 1u64
+    s.scroll_back = 0u64
+}
+
+fn append_system_error(mut s: TuiState, text: str) {
+    s.items.push(new_tui_item(.Error, text))
+    s.version += 1u64
+    s.scroll_back = 0u64
+}
+
+fn reset_for_session(mut s: TuiState, sess: StoredSession) {
+    s.session = sess.clone()
+    s.session.origin = "tui".clone()
+    if !sess.model.is_empty() { s.model_id = sess.model.clone() }
+    s.mode = if sess.mode == "plan" { "plan".clone() } else { "build".clone() }
+    s.items = transcript_from_session(sess.clone())
+    s.lines = []
+    s.version += 1u64
+    s.lines_version = u64.MAX
+    s.scroll_back = 0u64
+    s.used = 0u64
+    s.saved_chars = 0u64
+    s.size = s.cfg.context_window
+    s.merge_assistant = false
+    s.merge_thought = false
+    s.approval_visible = false
+    s.running = false
+}
+
+fn new_tui_session(cfg: Config, cwd: str, model_id: str, mode: str, now: i64, id: str) -> StoredSession {
+    StoredSession {
+        id: id.clone(),
+        cwd: cwd.clone(),
+        title: "New session".clone(),
+        created_at: now,
+        updated_at: now,
+        model: model_id.clone(),
+        mode: mode.clone(),
+        origin: "tui".clone(),
+        messages: [],
+        usage: Usage {},
+    }
+}
+
+fn tui_submit(mut s: TuiState, queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, inbox: view std.sync.Channel<TuiEvent>, shared: view std.sync.Shared<std.sync.Mutex<TuiShared>>, waker: terminal.Waker) -> bool
+    needs { std.sys.Env }
+{
+    if s.running { return false }
+    let text: str = s.input.text().trim().clone()
+    if text.is_empty() { return false }
+    let rm: ResolvedModel = match resolve_model(s.cfg.clone(), s.model_id.clone()) {
+        .Ok(v) => v,
+        .Err(f) => { append_system_error(mut s, "Cannot start: ${f.message}"); return false },
+    }
+    let (key, bearer): (str, bool) = match resolve_credentials(rm.clone()) {
+        .Ok(v) => v,
+        .Err(f) => { append_system_error(mut s, "Cannot start: ${f.message}"); return false },
+    }
+    let sdir: str = sessions_dir()
+    s.session.model = rm.id.clone()
+    s.session.mode = s.mode.clone()
+    s.session.origin = "tui".clone()
+    s.model_id = rm.id.clone()
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let ui: Ui = new_tui_ui(inbox.sink(), waker, shared.share(), s.session.id.clone(), s.cwd.clone())
+    let job: TuiJob = TuiJob {
+        ui,
+        src,
+        session: s.session.clone(),
+        cfg: s.cfg.clone(),
+        rm,
+        key,
+        bearer,
+        cwd: s.cwd.clone(),
+        mode: s.mode.clone(),
+        user_text: text.clone(),
+        sessions_dir: sdir,
+    }
+    let queued: bool = std.sync.Shared.with_mutex<TuiJobQueue, bool>(queue, { mut q =>
+        q.jobs.push(Option.Some(job))
+        true
+    })
+    if !queued {
+        append_system_error(mut s, "Could not schedule the turn")
+        return false
+    }
+    s.items.push(new_tui_item(.User, text.clone()))
+    reset_merge(mut s)
+    s.running = true
+    s.scroll_back = 0u64
+    s.approval_visible = false
+    s.input.clear()
+    s.version += 1u64
+    true
+}
+
+/// Applies an approval key (`y`, `a`, `n`, `d`, Escape) and writes the decision for the worker.
+fn tui_decide(mut s: TuiState, shared: view std.sync.Shared<std.sync.Mutex<TuiShared>>, decision: str, note: str) {
+    std.sync.Shared.with_mutex<TuiShared, ()>(shared, { mut sh => sh.approval_decision = decision.clone() })
+    s.approval_visible = false
+    append_meta(mut s, note)
+}
+
+fn run_tui_command(mut s: TuiState, text: str, queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, inbox: view std.sync.Channel<TuiEvent>, shared: view std.sync.Shared<std.sync.Mutex<TuiShared>>, waker: terminal.Waker) -> tui.Action
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys }
+{
+    let cmd: str = text.trim().clone()
+    s.input.clear()
+    if cmd == "/exit" || cmd == "/quit" { return .Quit }
+    if cmd == "/help" {
+        append_meta(mut s, "/model [id] · list or switch models")
+        append_meta(mut s, "/mode [build|plan] · show or switch mode")
+        append_meta(mut s, "/new · start a new session")
+        append_meta(mut s, "/sessions · list saved TUI sessions")
+        append_meta(mut s, "/resume <id> · reopen a saved session")
+        append_meta(mut s, "/exit · quit")
+        append_meta(mut s, "Keys: enter send · shift+enter newline · pgup/pgdn scroll · ctrl+c clear/quit")
+        return .Redraw
+    }
+    if cmd == "/new" {
+        if s.running { append_meta(mut s, "Wait for the current turn to finish before starting a new session."); return .Redraw }
+        let now: i64 = now_epoch_secs()
+        let base: str = new_session_id()
+        let id: str = "${base}_${(now % 100000i64).to_u64()}"
+        let sess: StoredSession = new_tui_session(s.cfg.clone(), s.cwd.clone(), s.model_id.clone(), s.mode.clone(), now, id)
+        reset_for_session(mut s, sess)
+        append_meta(mut s, "New session")
+        return .Redraw
+    }
+    if cmd == "/model" || cmd.starts_with("/model ") {
+        if cmd == "/model" {
+            let models: Vec<ModelEntry> = catalog_models(s.cfg.clone())
+            append_meta(mut s, if models.len() == 0u64 { "No models listed in config. Use /model provider/model." } else { "Models" })
+            for m in models {
+                let mark: str = if m.id == s.model_id { "◆" } else { " " }
+                let label: str = if m.name.is_empty() { m.id.clone() } else { "${m.name} (${m.id})" }
+                append_meta(mut s, "$mark ${label}")
+            }
+            return .Redraw
+        }
+        if s.running { append_meta(mut s, "Wait for the current turn to finish before switching models."); return .Redraw }
+        let wanted: str = cmd[7u64..].trim().clone()
+        if wanted.is_empty() { append_meta(mut s, "Usage: /model provider/model"); return .Redraw }
+        match resolve_model(s.cfg.clone(), wanted.clone()) {
+            .Ok(rm) => {
+                match resolve_credentials(rm.clone()) {
+                    .Ok(_) => {
+                        s.model_id = rm.id.clone()
+                        s.session.model = rm.id.clone()
+                        append_meta(mut s, "Model set to ${rm.id}")
+                    },
+                    .Err(f) => append_system_error(mut s, f.message.clone()),
+                }
+            },
+            .Err(f) => append_system_error(mut s, f.message.clone()),
+        }
+        return .Redraw
+    }
+    if cmd == "/mode" || cmd.starts_with("/mode ") {
+        if cmd == "/mode" { append_meta(mut s, "Mode: ${s.mode}"); return .Redraw }
+        if s.running { append_meta(mut s, "Wait for the current turn to finish before switching modes."); return .Redraw }
+        let wanted: str = cmd[6u64..].trim().clone()
+        if wanted != "build" && wanted != "plan" {
+            append_system_error(mut s, "Mode must be build or plan")
+            return .Redraw
+        }
+        s.mode = wanted.clone()
+        s.session.mode = wanted.clone()
+        let _ = save_session(s.session.clone())
+        append_meta(mut s, if wanted == "plan" { "Plan mode: read-only" } else { "Build mode: edits and commands enabled" })
+        return .Redraw
+    }
+    if cmd == "/sessions" {
+        let all: Vec<StoredSession> = list_sessions()
+        let shown: u64 = 0u64
+        append_meta(mut s, "Saved sessions")
+        for sess in all {
+            if shown >= 8u64 { break }
+            if sess.origin != "tui" { continue }
+            if sess.cwd != s.cwd { continue }
+            let title: str = if sess.title.is_empty() { "(untitled)" } else { sess.title.clone() }
+            append_meta(mut s, "${sess.id}  ${title}  ${iso8601_utc(sess.updated_at)}")
+            shown += 1u64
+        }
+        if shown == 0u64 { append_meta(mut s, "No saved sessions for this workspace.") }
+        return .Redraw
+    }
+    if cmd.starts_with("/resume ") {
+        if s.running { append_meta(mut s, "Wait for the current turn to finish before resuming a session."); return .Redraw }
+        let id: str = cmd[8u64..].trim().clone()
+        match load_session(id.clone()) {
+            .Some(sess) => {
+                if sess.origin != "tui" && !sess.origin.is_empty() {
+                    append_system_error(mut s, "Session $id was created by another client; open it from that client.")
+                    return .Redraw
+                }
+                reset_for_session(mut s, sess.clone())
+                append_meta(mut s, "Resumed ${sess.title}")
+            },
+            .None => append_system_error(mut s, "Session not found: $id"),
+        }
+        return .Redraw
+    }
+    append_system_error(mut s, "Unknown command: $cmd (try /help)")
+    .Redraw
+}
+
+fn tui_on_event(mut s: TuiState, ev: terminal.Event, queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, inbox: view std.sync.Channel<TuiEvent>, shared: view std.sync.Shared<std.sync.Mutex<TuiShared>>, waker: terminal.Waker) -> tui.Action
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.TermWakeSys }
+{
+    match ev {
+        terminal.Event.Key { code, mods, kind } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl: bool = (mods & terminal.MOD_CTRL) != 0
+            let plain: bool = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+            if s.approval_visible {
+                if plain && (code == 'y' || code == 'Y') { tui_decide(mut s, shared, "allow", "Approved · allow once"); return .Redraw }
+                if plain && (code == 'a' || code == 'A') { tui_decide(mut s, shared, "always", "Approved · always for this tool this turn"); return .Redraw }
+                if plain && (code == 'n' || code == 'N') { tui_decide(mut s, shared, "deny", "Rejected"); return .Redraw }
+                if plain && (code == 'd' || code == 'D') { tui_decide(mut s, shared, "never", "Rejected · always for this tool this turn"); return .Redraw }
+                if code == terminal.KEY_ESCAPE { tui_decide(mut s, shared, "deny", "Rejected"); return .Redraw }
+                return .Redraw
+            }
+            if s.running {
+                if code == terminal.KEY_PAGE_UP { scroll_up(mut s); return .Redraw }
+                if code == terminal.KEY_PAGE_DOWN { scroll_down(mut s); return .Redraw }
+                // Swallow Ctrl-C and Enter while a turn is in flight so the worker can settle.
+                if ctrl && (code == 'c' || code == 'C') { return .Redraw }
+                return .None
+            }
+            if code == terminal.KEY_PAGE_UP { scroll_up(mut s); return .Redraw }
+            if code == terminal.KEY_PAGE_DOWN { scroll_down(mut s); return .Redraw }
+            if ctrl && (code == 'c' || code == 'C') {
+                if !s.input.is_empty() {
+                    s.input.clear()
+                    return .Redraw
+                }
+                return .Quit
+            }
+            let action: tui.InputAction = s.input.handle_key(tui.KeyEvent { code, mods, kind })
+            if action is .Submit {
+                let text: str = s.input.text().trim().clone()
+                if text.is_empty() { return .None }
+                if text.starts_with("/") {
+                    return run_tui_command(mut s, text, queue, inbox, shared, waker)
+                }
+                let _ = tui_submit(mut s, queue, inbox, shared, waker)
+                return .Redraw
+            }
+            if action is .Cancel {
+                s.input.clear()
+                return .Redraw
+            }
+            .Redraw
+        },
+        _ => .None,
+    }
+}
+
+fn scroll_up(mut s: TuiState) {
+    let max_scroll: u64 = if s.lines.len() > s.body_rows { s.lines.len() - s.body_rows } else { 0u64 }
+    let step: u64 = if s.body_rows > 4u64 { s.body_rows - 2u64 } else { 4u64 }
+    s.scroll_back = std.num.min<u64>(max_scroll, s.scroll_back + step)
+}
+
+fn scroll_down(mut s: TuiState) {
+    let step: u64 = if s.body_rows > 4u64 { s.body_rows - 2u64 } else { 4u64 }
+    if s.scroll_back <= step { s.scroll_back = 0u64 } else { s.scroll_back -= step }
+}
+
+// ---------- Drawing ----------
+
+fn format_count(n: u64) -> str {
+    if n < 1000u64 { return "$n" }
+    let s: str = ""
+    let digits: str = "$n"
+    let first: u64 = digits.len() % 3u64
+    for i in 0..digits.len() {
+        if i > 0u64 && (i % 3u64) == (if first == 0u64 { 0u64 } else { first }) {
+            s.push(",")
+        }
+        s.push(digits[i..i + 1u64].clone())
+    }
+    s
+}
+
+fn format_tokens_short(n: u64) -> str {
+    if n < 1000u64 { "$n" }
+    else if n < 1_000_000u64 {
+        let whole: u64 = n / 1000u64
+        let tenth: u64 = (n % 1000u64) / 100u64
+        if tenth == 0u64 { "${whole}k" } else { "$whole.${tenth}k" }
+    } else {
+        let whole: u64 = n / 1_000_000u64
+        let tenth: u64 = (n % 1_000_000u64) / 100_000u64
+        if tenth == 0u64 { "${whole}M" } else { "$whole.${tenth}M" }
+    }
+}
+
+fn context_percent(used: u64, size: u64) -> str {
+    if size == 0u64 || used == 0u64 { return "0%".clone() }
+    let tenths: u64 = std.num.min<u64>(1000u64, (used * 1000u64) / size)
+    let whole: u64 = tenths / 10u64
+    let tenth: u64 = tenths % 10u64
+    if tenth == 0u64 { "$whole%" } else { "$whole.${tenth}%" }
+}
+
+fn short_path_display(cwd: str) -> str {
+    if cwd == "/" { return "/" }
+    let parts: Vec<str> = cwd.split("/")
+    if parts.len() <= 1u64 { return cwd.clone() }
+    let last: str = parts[parts.len() - 1u64].clone()
+    if last.is_empty() { return cwd.clone() }
+    let parent: str = if parts.len() >= 3u64 { parts[parts.len() - 2u64].clone() } else { "".clone() }
+    if parent.is_empty() { "/$last" } else { "…/$parent/$last" }
+}
+
+fn short_id(id: str) -> str {
+    if id.len <= 9u64 { id.clone() } else { id[0u64..9u64].clone() }
+}
+
+fn gutter_for(line: TuiLine) -> (str, tui.Color, bool) {
+    // Returns (glyph, foreground, dim)
+    match line.kind {
+        LK_USER => if line.first { ("◆".clone(), c_vein(), false) } else { ("│".clone(), c_vein_dim(), false) },
+        LK_ASSISTANT => if line.first { ("●".clone(), c_vein_mid(), false) } else { ("│".clone(), c_vein_dim(), false) },
+        LK_THOUGHT => ("┆".clone(), c_muted(), true),
+        LK_TOOL_WAIT => if line.first { ("◇".clone(), c_secondary(), false) } else { ("│".clone(), c_border_strong(), false) },
+        LK_TOOL_RUN => if line.first { ("◈".clone(), c_vein_mid(), false) } else { ("│".clone(), c_vein_dim(), false) },
+        LK_TOOL_OK => if line.first { ("◆".clone(), c_ok(), false) } else { ("│".clone(), c_border_strong(), false) },
+        LK_TOOL_ERR => if line.first { ("◆".clone(), c_err(), false) } else { ("│".clone(), c_err(), true) },
+        LK_ERROR => if line.first { ("!".clone(), c_err(), false) } else { ("│".clone(), c_err(), true) },
+        LK_META => ("·".clone(), c_muted(), false),
+        _ => ("│".clone(), c_border(), false),
+    }
+}
+
+fn line_colors(kind: u8) -> (tui.Color, bool, bool) {
+    // (foreground, bold, dim)
+    if kind == LK_USER { (c_text(), true, false) }
+    else if kind == LK_ASSISTANT { (c_text(), false, false) }
+    else if kind == LK_THOUGHT { (c_muted(), false, true) }
+    else if kind == LK_TOOL_WAIT { (c_secondary(), false, false) }
+    else if kind == LK_TOOL_RUN { (c_secondary(), false, false) }
+    else if kind == LK_TOOL_OK { (c_secondary(), false, false) }
+    else if kind == LK_TOOL_ERR { (c_err(), false, false) }
+    else if kind == LK_ERROR { (c_err(), false, false) }
+    else if kind == LK_META { (c_muted(), false, false) }
+    else { (c_muted(), false, true) }
+}
+
+fn draw_hint(mut v: tui.View<TuiEvent>, key: str, label: str) {
+    v.row_keyed("h_$key", width: .Hug, height: .fixed(1), gap: 1) { mut v =>
+        v.text(" $key ", foreground: c_secondary(), background: c_elevated())
+        v.text(label, foreground: c_muted())
+    }
+}
+
+fn draw_welcome(mut v: tui.View<TuiEvent>, cols: u16) {
+    let show_mark: bool = cols >= 56u16
+    v.row_keyed("welcome", width: .Fill, height: .Hug, padding: .{ left: 2u8, right: 2u8, top: 2u8, bottom: 0u8 }, gap: 3u8) { mut v =>
+        if show_mark {
+            v.col_keyed("welcome_mark", width: .Hug, height: .Hug, gap: 0u8) { mut v =>
+                v.text("██   ██", foreground: c_vein(), bold: true)
+                v.text("██   ██", foreground: c_vein(), bold: true)
+                v.text("██   ██", foreground: c_vein_mid())
+                v.text(" ██ ██ ", foreground: c_vein_mid())
+                v.text("  ███  ", foreground: c_vein_dim())
+            }
+        }
+        v.col_keyed("welcome_copy", width: .Fill, height: .Hug, gap: 1u8) { mut v =>
+            v.text("A coding agent in your terminal", foreground: c_text(), bold: true)
+            v.text("Reads before it edits. Keeps tool output bounded. Shows what it verified.", foreground: c_secondary(), wrap: true)
+            v.text("", foreground: c_muted())
+            v.text("Type a request below, or start with one of these:", foreground: c_muted())
+            v.row_keyed("ex1", width: .Fill, gap: 1u8) { mut v =>
+                v.text("›", foreground: c_vein(), width: .fixed(1))
+                v.text("explain this codebase", foreground: c_secondary())
+            }
+            v.row_keyed("ex2", width: .Fill, gap: 1u8) { mut v =>
+                v.text("›", foreground: c_vein(), width: .fixed(1))
+                v.text("find and fix the failing test", foreground: c_secondary())
+            }
+            v.row_keyed("ex3", width: .Fill, gap: 1u8) { mut v =>
+                v.text("›", foreground: c_vein(), width: .fixed(1))
+                v.text("add a CLI flag and update the docs", foreground: c_secondary())
+            }
+        }
+    }
+}
+
+fn filled_from_tenths(used: u64, size: u64, bar_w: u64) -> u64 {
+    if size == 0u64 || used == 0u64 { return 0u64 }
+    let scaled: u64 = std.num.min<u64>(1000u64, (used * 1000u64) / size)
+    (scaled * bar_w + 500u64) / 1000u64
+}
+
+fn draw_sidebar(mut v: tui.View<TuiEvent>, s: TuiState) {
+    let pct: u64 = if s.size == 0u64 { 0u64 } else { std.num.min<u64>(100u64, (s.used * 100u64) / s.size) }
+    let pct_text: str = context_percent(s.used, s.size)
+    let bar_w: u64 = 22u64
+    let filled: u64 = if s.used >= s.size && s.size > 0u64 { bar_w } else if s.used > 0u64 && filled_from_tenths(s.used, s.size, bar_w) == 0u64 { 1u64 } else { filled_from_tenths(s.used, s.size, bar_w) }
+    let bar: str = ""
+    let i: u64 = 0u64
+    while i < bar_w {
+        if i < filled { bar.push("█") } else { bar.push("░") }
+        i += 1u64
+    }
+    let saved: u64 = s.saved_chars / 4u64
+    let total_in: u64 = s.session.usage.input_tokens
+    let total_out: u64 = s.session.usage.output_tokens
+    let total_cached: u64 = s.session.usage.cache_read_tokens
+    let mode_color: tui.Color = if s.mode == "plan" { c_warn() } else { c_secondary() }
+    let model_text: str = if s.model_id.is_empty() { "no model" } else { s.model_id.clone() }
+
+    v.col_keyed("sidebar", width: .fixed(28u16), height: .Fill, background: c_sidebar(), padding: .{ left: 2u8, right: 2u8, top: 1u8, bottom: 1u8 }, gap: 1u8) { mut v =>
+        v.col_keyed("sec_session", width: .Fill, height: .Hug, gap: 0u8) { mut v =>
+            v.text("Session", foreground: c_muted())
+            v.text(model_text.clone(), foreground: c_text(), width: .Fill)
+            v.text("● ${s.mode} mode · ${short_id(s.session.id.clone())}", foreground: mode_color, width: .Fill)
+            v.text(short_path_display(s.cwd.clone()), foreground: c_secondary(), width: .Fill)
+        }
+        v.text("", foreground: c_muted())
+        v.col_keyed("sec_context", width: .Fill, height: .Hug, gap: 0u8) { mut v =>
+            v.text("Context", foreground: c_muted())
+            v.text("$pct_text · ${format_tokens_short(s.used)} / ${format_tokens_short(s.size)}", foreground: c_text(), width: .Fill)
+            v.text(bar, foreground: if pct >= 85u64 { c_warn() } else { c_vein_mid() }, width: .Fill)
+            v.text(if pct >= 85u64 { "Old tool output will be pruned." } else { "Pruned before the limit." }, foreground: c_muted(), width: .Fill)
+        }
+        v.text("", foreground: c_muted())
+        v.col_keyed("sec_tokens", width: .Fill, height: .Hug, gap: 0u8) { mut v =>
+            v.text("Efficiency", foreground: c_muted())
+            v.text(format_count(saved), foreground: c_vein(), bold: true)
+            v.text("tokens saved", foreground: c_secondary(), width: .Fill)
+            v.text("in ${format_tokens_short(total_in)} · out ${format_tokens_short(total_out)}", foreground: c_muted(), width: .Fill)
+            v.text("cached ${format_tokens_short(total_cached)}", foreground: c_muted(), width: .Fill)
+        }
+        v.text("", foreground: c_muted())
+        v.col_keyed("sec_keys", width: .Fill, height: .Hug, gap: 0u8) { mut v =>
+            v.text("Keys", foreground: c_muted())
+            v.row_keyed("k1", gap: 1u8) { mut v =>
+                v.text(" enter ", foreground: c_secondary(), background: c_elevated())
+                v.text("send", foreground: c_muted())
+            }
+            v.row_keyed("k3", gap: 1u8) { mut v =>
+                v.text(" pgup/pgdn ", foreground: c_secondary(), background: c_elevated())
+                v.text("scroll", foreground: c_muted())
+            }
+            v.row_keyed("k5", gap: 1u8) { mut v =>
+                v.text(" /help ", foreground: c_secondary(), background: c_elevated())
+                v.text("commands", foreground: c_muted())
+            }
+            v.row_keyed("k4", gap: 1u8) { mut v =>
+                v.text(" ctrl+c ", foreground: c_secondary(), background: c_elevated())
+                v.text("clear / quit", foreground: c_muted())
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        v.text("vein $VERSION", foreground: c_muted(), width: .Fill)
+    }
+}
+
+fn draw_approval_overlay(mut v: tui.View<TuiEvent>, s: TuiState) {
+    let overlay: tui.Overlay = tui.Overlay {
+        width: .Fill,
+        max_width: 70u16,
+        height: .Hug,
+        background: c_elevated(),
+        border: .Rounded,
+        border_color: c_vein_mid(),
+        padding: .{ left: 2u8, right: 2u8, top: 1u8, bottom: 1u8 },
+        gap: 1u8,
+        anchor: .Center,
+        backdrop: true,
+        backdrop_alpha: 150u8,
+        focusable: false,
+        trap_focus: true,
+    }
+    v.overlay("approval", overlay) { mut v =>
+        v.row_keyed("ap_head", width: .Fill, gap: 1u8) { mut v =>
+            v.text("◆", foreground: c_vein(), width: .fixed(1))
+            v.text("Approve tool", foreground: c_text(), bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text(if s.approval_kind.is_empty() { "action" } else { "${s.approval_kind}" }, foreground: c_muted())
+        }
+        v.text(s.approval_title.clone(), foreground: c_text(), wrap: true, width: .Fill)
+        if !s.approval_detail.is_empty() {
+            v.box_keyed("ap_detail", tui.Box { width: .Fill, height: .fixed(4u16), background: c_surface(), padding: .{ left: 1u8, right: 1u8, top: 0u8, bottom: 0u8 } }) { mut v =>
+                v.text(s.approval_detail.clone(), foreground: c_secondary(), wrap: true, width: .Fill, height: .fixed(4u16))
+            }
+        }
+        v.row_keyed("ap_keys", width: .Fill, gap: 2u8) { mut v =>
+            draw_hint(mut v, "y", "allow once")
+            draw_hint(mut v, "a", "always")
+            draw_hint(mut v, "n", "reject")
+            draw_hint(mut v, "d", "never")
+        }
+    }
+}
+
+fn tui_draw(mut s: TuiState, mut v: tui.View<TuiEvent>) {
+    let cols: u16 = v.width()
+    let rows: u16 = v.height()
+    s.last_cols = cols
+    s.last_rows = rows
+    let cols_u: u64 = cols.to_u64()
+    let rows_u: u64 = rows.to_u64()
+    let show_sidebar: bool = cols_u >= 100u64 && rows_u >= 30u64
+    let sidebar_w: u64 = if show_sidebar { 28u64 } else { 0u64 }
+    let body_rows: u64 = if rows_u > 6u64 { rows_u - 6u64 } else { 4u64 }
+    s.body_rows = body_rows
+    let content_w: u64 = if cols_u > sidebar_w + 10u64 { cols_u - sidebar_w - 8u64 } else { 20u64 }
+    if s.lines_version != s.version || s.lines_width != content_w {
+        s.lines = build_lines(s.items.clone(), content_w)
+        s.lines_version = s.version
+        s.lines_width = content_w
+    }
+
+    v.col_keyed("root", width: .Fill, height: .Fill, background: c_base()) { mut v =>
+        // Top bar
+        v.row_keyed("topbar", width: .Fill, height: .fixed(1u16), background: c_sidebar(), padding: .x(1u8), gap: 1u8) { mut v =>
+            v.text("vein", foreground: c_vein(), bold: true)
+            v.text("│", foreground: c_border())
+            v.text(if s.model_id.is_empty() { "no model" } else { s.model_id.clone() }, foreground: c_secondary())
+            if show_sidebar && !s.session.title.is_empty() && s.session.title != "New session" {
+                v.text("│", foreground: c_border())
+                v.text(s.session.title.clone(), foreground: c_muted())
+            }
+            v.spacer(.Fill, .fixed(1))
+            if s.running {
+                v.text("●", foreground: c_vein())
+                v.text("working", foreground: c_text())
+                v.text("│", foreground: c_border())
+            }
+            v.text("${s.mode} mode", foreground: if s.mode == "plan" { c_warn() } else { c_secondary() })
+            if !show_sidebar {
+                v.text("│", foreground: c_border())
+                v.text("ctx ${context_percent(s.used, s.size)}", foreground: c_muted())
+            }
+        }
+        v.divider(foreground: c_border(), border: .Single)
+
+        // Main body: transcript + optional sidebar
+        v.row_keyed("body", width: .Fill, height: .Fill, gap: 0u8) { mut v =>
+            v.col_keyed("transcript", width: .Fill, height: .Fill, background: c_base(), clip: true) { mut v =>
+                let empty: bool = s.items.len() == 0u64
+                if empty {
+                    draw_welcome(mut v, cols)
+                } else {
+                    let total: u64 = s.lines.len()
+                    let max_scroll: u64 = if total > body_rows { total - body_rows } else { 0u64 }
+                    let back: u64 = std.num.min<u64>(s.scroll_back, max_scroll)
+                    let end: u64 = if total > back { total - back } else { 0u64 }
+                    let start: u64 = if end > body_rows { end - body_rows } else { 0u64 }
+                    v.col_keyed("lines", width: .Fill, height: .Fill, padding: .{ left: 2u8, right: 2u8, top: 0u8, bottom: 0u8 }, gap: 0u8) { mut v =>
+                        for r in 0..body_rows {
+                            let idx: u64 = start + r
+                            if idx < end && idx < total {
+                                let line: TuiLine = s.lines[idx].clone()
+                                let (glyph, gcol, gdim) = gutter_for(line)
+                                let (fg, bold, dim) = line_colors(line.kind)
+                                v.row_keyed("row_$r", width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                                    v.text(glyph, foreground: gcol, dim: gdim, width: .fixed(1u16))
+                                    v.text(line.text.clone(), foreground: fg, bold: bold, dim: dim, width: .Fill)
+                                }
+                            } else {
+                                v.row_keyed("row_$r", width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                                    v.text("", width: .Fill)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if show_sidebar {
+                draw_sidebar(mut v, s)
+            }
+        }
+
+        // Composer
+        v.col_keyed("composer", width: .Fill, height: .Hug, background: c_base(), padding: .{ left: 1u8, right: 1u8, top: 0u8, bottom: 0u8 }, gap: 0u8) { mut v =>
+            let input_opts: tui.TextInputOptions = tui.TextInputOptions {
+                width: .Fill,
+                height: .fixed(3u16),
+                border: .Rounded,
+                border_color: if s.running { c_border() } else { c_vein_border() },
+                background: c_surface(),
+                foreground: c_text(),
+                placeholder_color: c_muted(),
+                padding: .x(1u8),
+            }
+            tui.text_input_themed(mut v, "prompt", mut s.input, if s.running { "working…" } else { "Ask vein to inspect, edit or explain…" }, input_opts)
+            v.row_keyed("hints", width: .Fill, height: .fixed(1u16), padding: .x(1u8), gap: 2u8) { mut v =>
+                if s.running {
+                    v.text("●", foreground: c_vein())
+                    v.text("working", foreground: c_secondary())
+                    v.text("·", foreground: c_border())
+                    v.text("enter is paused until this turn finishes", foreground: c_muted())
+                    v.spacer(.Fill, .fixed(1))
+                    draw_hint(mut v, "pgup/pgdn", "scroll")
+                } else {
+                    draw_hint(mut v, "enter", "send")
+                    draw_hint(mut v, "shift+enter", "newline")
+                    draw_hint(mut v, "pgup/pgdn", "scroll")
+                    v.spacer(.Fill, .fixed(1))
+                    v.text("ctrl+c quit", foreground: c_muted())
+                }
+            }
+        }
+
+        if s.approval_visible {
+            draw_approval_overlay(mut v, s)
+        }
+    }
+}
+
+// ---------- Startup and run loop ----------
+
+fn latest_tui_session(cwd: str) -> Option<StoredSession> needs { std.sys.Env, std.sys.Fs } {
+    let all: Vec<StoredSession> = list_sessions()
+    for s in all {
+        if s.origin == "tui" && s.cwd == cwd { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn run_tui() -> u8
+    needs { std.sys.FsSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let cwd: str = real_cwd()
+    let cfg: Config = load_config(cwd.clone())
+    let now: i64 = now_epoch_secs()
+    let loaded: Option<StoredSession> = latest_tui_session(cwd.clone())
+    let initial_sess: StoredSession = match loaded {
+        .Some(s) => s,
+        .None => {
+            let base: str = new_session_id()
+            let id: str = "${base}_${(now % 100000i64).to_u64()}"
+            new_tui_session(cfg.clone(), cwd.clone(), cfg.model.clone(), if cfg.mode == "plan" { "plan".clone() } else { "build".clone() }, now, id)
+        },
+    }
+    let mode0: str = if initial_sess.mode == "plan" { "plan".clone() } else { "build".clone() }
+    let model0: str = if initial_sess.model.is_empty() { cfg.model.clone() } else { initial_sess.model.clone() }
+    let ctx_window: u64 = cfg.context_window
+    let state: TuiState = TuiState {
+        cfg,
+        model_id: model0,
+        mode: mode0,
+        cwd: cwd.clone(),
+        session: initial_sess.clone(),
+        input: tui.TextInputState.multiline(),
+        running: false,
+        items: transcript_from_session(initial_sess.clone()),
+        lines: [],
+        lines_version: u64.MAX,
+        lines_width: 0u64,
+        version: 1u64,
+        scroll_back: 0u64,
+        body_rows: 20u64,
+        merge_assistant: false,
+        merge_thought: false,
+        used: 0u64,
+        size: ctx_window,
+        saved_chars: 0u64,
+        approval_visible: false,
+        approval_id: 0u64,
+        approval_title: "".clone(),
+        approval_detail: "".clone(),
+        approval_kind: "".clone(),
+        last_cols: 80u16,
+        last_rows: 24u16,
+    }
+    let wake: terminal.WakeChannel = terminal.WakeChannel.open()
+    let waker: terminal.Waker = wake.waker()
+    let inbox: std.sync.Channel<TuiEvent> = std.sync.Channel.new<TuiEvent>(0u64)
+    let shared: std.sync.Shared<std.sync.Mutex<TuiShared>> = std.sync.Shared.new_mutex<TuiShared>(TuiShared {})
+    let queue: std.sync.Shared<std.sync.Mutex<TuiJobQueue>> = std.sync.Shared.new_mutex<TuiJobQueue>(TuiJobQueue { jobs: [], closed: false })
+    let tx_holder: std.sync.Shared<std.sync.Mutex<Option<std.sync.Sink<TuiEvent>>>> = std.sync.Shared.new_mutex<Option<std.sync.Sink<TuiEvent>>>(Option.Some(inbox.sink()))
+    let run_cfg: tui.RunConfig = tui.RunConfig { title: "vein".clone(), mouse: false, kitty: true, probes: true }
+    let rt: tui.Runtime<TuiEvent> = tui.Runtime.new<TuiEvent>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_cfg)
+    let run_status: i32 = scope {
+        let worker: std.tasks.Task<(), std.tasks.NoError> = fork {
+            tui_worker_loop(queue, tx_holder, waker)
+        }
+        let code: i32 = tui.run(
+            mut rt,
+            mut state,
+            run_cfg,
+            wake,
+            inbox,
+            { mut s, mut v => tui_draw(mut s, mut v) },
+            { mut s, move ev => tui_on_message(mut s, ev) },
+            { mut s, ev, _ => tui_on_event(mut s, ev, queue, inbox, shared, waker) },
+        )
+        close_tui_queue(queue)
+        worker.join_ok()
+        code
+    }
+    release_tui_queue(move queue)
+    std.sync.Shared.release_mutex_with<Option<std.sync.Sink<TuiEvent>>>(move tx_holder, |move o| {
+        match move o {
+            .Some(tx) => tx.release(),
+            .None => (),
+        }
+    })
+    std.sync.Shared.release_mutex(move shared)
+    terminal.WakeChannel.close(move wake)
+    std.sync.Channel.release(move inbox)
+    if run_status == 0i32 { 0u8 } else { 1u8 }
+}

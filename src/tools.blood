@@ -1,0 +1,688 @@
+/// Built-in coding tools: read, write, edit, bash, grep, glob. Tool output is bounded at the
+/// source so large files and command logs do not flood the model context.
+namespace vein
+
+pub const TOOL_READ: str = "read"
+pub const TOOL_WRITE: str = "write"
+pub const TOOL_EDIT: str = "edit"
+pub const TOOL_BASH: str = "bash"
+pub const TOOL_GREP: str = "grep"
+pub const TOOL_GLOB: str = "glob"
+
+pub const MAX_GREP_RESULTS: u64 = 500
+pub const MAX_GLOB_RESULTS: u64 = 300
+pub const MAX_GREP_FILE_BYTES: u64 = 2_097_152
+pub const MAX_GREP_LINE_CHARS: u64 = 240
+pub const MAX_BASH_TIMEOUT_S: u64 = 600
+
+/// Per-session limits copied into the tool context once when a turn starts.
+@derive(std.Eq)
+pub struct ToolContext {
+    pub mode: str,
+    pub max_output: u64,
+    pub read_default_lines: u64,
+    pub read_max_lines: u64,
+}
+
+/// Tool catalogue entry sent to providers and shown by `vein`.
+@derive(std.Eq)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters: str,
+}
+
+const READ_SCHEMA: str = r#"{"type":"object","properties":{"file_path":{"type":"string","description":"Path to the text file"},"offset":{"type":"integer","minimum":1,"description":"1-based first line"},"limit":{"type":"integer","minimum":1,"description":"Maximum lines to return"}},"required":["file_path"],"additionalProperties":false}"#;
+
+const WRITE_SCHEMA: str = r#"{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}},"required":["file_path","content"],"additionalProperties":false}"#;
+
+const EDIT_SCHEMA: str = r#"{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string","description":"Exact text to replace"},"new_string":{"type":"string"},"replace_all":{"type":"boolean","description":"Replace every occurrence (default false)"}},"required":["file_path","old_string","new_string"],"additionalProperties":false}"#;
+
+const BASH_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to run"},"timeout":{"type":"integer","minimum":1,"maximum":600,"description":"Seconds before the command is killed"},"description":{"type":"string","description":"Short label for the action"}},"required":["command"],"additionalProperties":false}"#;
+
+const GREP_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression"},"path":{"type":"string","description":"File or directory (default .)"},"include":{"type":"string","description":"Glob for file names, e.g. *.rs"},"max_results":{"type":"integer","minimum":1,"maximum":500}},"required":["pattern"],"additionalProperties":false}"#;
+
+const GLOB_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob such as **/*.blood or src/*.ts"},"path":{"type":"string","description":"Directory (default .)"}},"required":["pattern"],"additionalProperties":false}"#;
+
+/// Tools available in `build` mode; `plan` mode exposes only read, grep and glob.
+pub fn tool_specs(mode: str) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = [
+        ToolSpec {
+            name: TOOL_READ,
+            description: "Read a text file. Returns a line-range header and plain lines (no line numbers); use offset and limit to page through long files.",
+            parameters: READ_SCHEMA,
+        },
+        ToolSpec {
+            name: TOOL_GREP,
+            description: "Search file contents with a regular expression. Returns path:line:text lines, capped. Use instead of reading whole files.",
+            parameters: GREP_SCHEMA,
+        },
+        ToolSpec {
+            name: TOOL_GLOB,
+            description: "Find files by glob pattern. Returns relative paths, capped.",
+            parameters: GLOB_SCHEMA,
+        },
+    ]
+    if mode == "plan" {
+        return out
+    }
+    out.push(ToolSpec {
+        name: TOOL_EDIT,
+        description: "Replace exact text in a file. Fails unless old_string occurs once, unless replace_all is true. Prefer over rewriting whole files.",
+        parameters: EDIT_SCHEMA,
+    })
+    out.push(ToolSpec {
+        name: TOOL_WRITE,
+        description: "Create or overwrite a file with the complete content.",
+        parameters: WRITE_SCHEMA,
+    })
+    out.push(ToolSpec {
+        name: TOOL_BASH,
+        description: "Run a shell command in the workspace. Output is tail-limited; prefer read/grep/glob for inspecting files.",
+        parameters: BASH_SCHEMA,
+    })
+    out
+}
+
+// Argument structs
+
+@derive(std.Json)
+struct ReadArgs {
+    file_path: Option<str> = Option.None,
+    path: Option<str> = Option.None,
+    offset: Option<u64> = Option.None,
+    limit: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+struct WriteArgs {
+    file_path: Option<str> = Option.None,
+    path: Option<str> = Option.None,
+    content: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct EditArgs {
+    file_path: Option<str> = Option.None,
+    path: Option<str> = Option.None,
+    old_string: Option<str> = Option.None,
+    new_string: Option<str> = Option.None,
+    replace_all: bool = false,
+}
+
+@derive(std.Json)
+struct BashArgs {
+    command: Option<str> = Option.None,
+    timeout: Option<u64> = Option.None,
+    description: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct GrepArgs {
+    pattern: Option<str> = Option.None,
+    path: Option<str> = Option.None,
+    include: Option<str> = Option.None,
+    max_results: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+struct GlobArgs {
+    pattern: Option<str> = Option.None,
+    path: Option<str> = Option.None,
+}
+
+fn choose_path(primary: Option<str>, fallback: Option<str>) -> str {
+    match primary {
+        .Some(v) => if v.is_empty() { "" } else { v.clone() },
+        .None => match fallback {
+            .Some(v) => if v.is_empty() { "" } else { v.clone() },
+            .None => "",
+        },
+    }
+}
+
+fn decode_args<T: std.Json>(raw: str) -> Result<T, str> {
+    let text: str = if raw.trim().is_empty() { "{}" } else { raw }
+    try {
+        .Ok(std.json.decode<T>(text)?)
+    } catch {
+        e => .Err("invalid arguments: ${e.format()}"),
+    }
+}
+
+// Preview and metadata used by UIs before execution.
+
+@derive(std.Eq)
+pub struct ToolPreview {
+    pub name: str,
+    pub kind: str,
+    pub title: str,
+    pub locations: Vec<str>,
+    pub mutation: bool,
+    pub error: str,
+}
+
+fn preview_error(name: str, kind: str, message: str) -> ToolPreview {
+    ToolPreview { name: name.clone(), kind: kind.clone(), title: name.clone(), locations: [], mutation: kind == "edit" || kind == "execute", error: message.clone() }
+}
+
+fn short_path(cwd: str, abs: str) -> str {
+    let prefix: str = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
+    if abs.starts_with(prefix) && abs.len > prefix.len {
+        abs[prefix.len..].clone()
+    } else {
+        abs.clone()
+    }
+}
+
+fn first_line(text: str, max_chars: u64) -> str {
+    let end: u64 = try { text.find("\n")? } catch { std.NotFound { .. } => text.len }
+    clip(text[0..end].clone(), max_chars).trim().clone()
+}
+
+/// Computes the display metadata and permission classification for a tool call. Never fails:
+/// invalid arguments are surfaced in `error` and by `execute`.
+pub fn preview_tool(ctx: ToolContext, cwd: str, call: ToolCall) -> ToolPreview {
+    match call.name {
+        "read" => {
+            let .Ok(args) = decode_args<ReadArgs>(call.arguments) else { return preview_error(TOOL_READ, "read", "invalid arguments") }
+            let path: str = choose_path(args.file_path, args.path)
+            if path.is_empty() { return preview_error(TOOL_READ, "read", "file_path is required") }
+            let abs: str = resolve_path(cwd, path)
+            ToolPreview { name: TOOL_READ, kind: "read", title: "Read ${short_path(cwd, abs.clone())}", locations: [abs], mutation: false, error: "" }
+        },
+        "grep" => {
+            let .Ok(args) = decode_args<GrepArgs>(call.arguments) else { return preview_error(TOOL_GREP, "search", "invalid arguments") }
+            let .Some(pattern) = args.pattern else { return preview_error(TOOL_GREP, "search", "pattern is required") }
+            let root: str = args.path ?? "."
+            let abs: str = resolve_path(cwd, root)
+            ToolPreview { name: TOOL_GREP, kind: "search", title: "Search \"${clip(pattern.clone(), 80)}\" in ${short_path(cwd, abs.clone())}", locations: [abs], mutation: false, error: "" }
+        },
+        "glob" => {
+            let .Ok(args) = decode_args<GlobArgs>(call.arguments) else { return preview_error(TOOL_GLOB, "search", "invalid arguments") }
+            let .Some(pattern) = args.pattern else { return preview_error(TOOL_GLOB, "search", "pattern is required") }
+            let root: str = args.path ?? "."
+            let abs: str = resolve_path(cwd, root)
+            ToolPreview { name: TOOL_GLOB, kind: "search", title: "Find ${clip(pattern.clone(), 80)} in ${short_path(cwd, abs.clone())}", locations: [abs], mutation: false, error: "" }
+        },
+        "edit" => {
+            let .Ok(args) = decode_args<EditArgs>(call.arguments) else { return preview_error(TOOL_EDIT, "edit", "invalid arguments") }
+            let path: str = choose_path(args.file_path, args.path)
+            if path.is_empty() { return preview_error(TOOL_EDIT, "edit", "file_path is required") }
+            let abs: str = resolve_path(cwd, path)
+            ToolPreview { name: TOOL_EDIT, kind: "edit", title: "Edit ${short_path(cwd, abs.clone())}", locations: [abs], mutation: true, error: "" }
+        },
+        "write" => {
+            let .Ok(args) = decode_args<WriteArgs>(call.arguments) else { return preview_error(TOOL_WRITE, "edit", "invalid arguments") }
+            let path: str = choose_path(args.file_path, args.path)
+            if path.is_empty() { return preview_error(TOOL_WRITE, "edit", "file_path is required") }
+            let abs: str = resolve_path(cwd, path)
+            ToolPreview { name: TOOL_WRITE, kind: "edit", title: "Write ${short_path(cwd, abs.clone())}", locations: [abs], mutation: true, error: "" }
+        },
+        "bash" => {
+            let .Ok(args) = decode_args<BashArgs>(call.arguments) else { return preview_error(TOOL_BASH, "execute", "invalid arguments") }
+            let .Some(command) = args.command else { return preview_error(TOOL_BASH, "execute", "command is required") }
+            ToolPreview { name: TOOL_BASH, kind: "execute", title: "Run: ${first_line(command.clone(), 100)}", locations: [], mutation: true, error: "" }
+        },
+        _ => preview_error(call.name.clone(), "other", "unknown tool"),
+    }
+}
+
+// Tool execution
+
+@derive(std.Eq)
+pub struct ToolResult {
+    pub ok: bool,
+    pub output: str,
+    pub summary: str,
+    pub display: str,
+    pub saved_chars: u64,
+}
+
+fn tool_error(message: str) -> ToolResult {
+    ToolResult { ok: false, output: "Error: $message", summary: message.clone(), display: "", saved_chars: 0 }
+}
+
+fn bound_output(text: str, max_chars: u64, hint: str) -> (str, u64) {
+    if text.len <= max_chars {
+        return (text.clone(), 0u64)
+    }
+    let keep: u64 = if max_chars > hint.len + 64u64 { max_chars - hint.len - 64u64 } else { max_chars / 2u64 }
+    let kept: str = clip(text, keep)
+    let saved: u64 = text.len - kept.len
+    ("$kept\n$hint", saved)
+}
+
+fn bound_tail(text: str, max_chars: u64) -> (str, u64) {
+    if text.len <= max_chars {
+        return (text.clone(), 0u64)
+    }
+    let marker_budget: u64 = 80u64
+    let keep: u64 = if max_chars > marker_budget { max_chars - marker_budget } else { max_chars / 2u64 }
+    let kept: str = tail_clip(text, keep)
+    let saved: u64 = text.len - kept.len
+    ("[… $saved earlier chars omitted]\n$kept", saved)
+}
+
+fn line_count(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let count: u64 = 1u64
+    let pos: u64 = 0u64
+    loop {
+        let next: Option<u64> = try { .Some(text.find_from("\n", pos)?) } catch { std.NotFound { .. } => .None }
+        match next {
+            .Some(at) => {
+                count += 1u64
+                pos = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    if text.ends_with("\n") { count - 1u64 } else { count }
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return out }
+    let pos: u64 = 0u64
+    let start: u64 = 0u64
+    loop {
+        let next: Option<u64> = try { .Some(text.find_from("\n", pos)?) } catch { std.NotFound { .. } => .None }
+        match next {
+            .Some(at) => {
+                out.push(text[start..at].clone())
+                start = at + 1u64
+                pos = start
+            },
+            .None => {
+                if start < text.len {
+                    out.push(text[start..].clone())
+                }
+                break
+            },
+        }
+    }
+    out
+}
+
+fn run_read(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Fs } {
+    let .Ok(args) = decode_args<ReadArgs>(raw) else { return tool_error("invalid arguments") }
+    let path: str = choose_path(args.file_path, args.path)
+    if path.is_empty() { return tool_error("file_path is required") }
+    let abs: str = resolve_path(cwd, path)
+    let disp: str = short_path(cwd, abs.clone())
+    let stat: std.sys.Stat = try { std.sys.Fs.stat(abs.clone())? } catch {
+        std.sys.IoError { kind, .. } => return tool_error("cannot read $disp: $kind"),
+    }
+    if stat.kind is .Dir { return tool_error("$disp is a directory; use glob to list files") }
+    let text: str = try { std.sys.Fs.read_text(abs.clone())? } catch {
+        std.Malformed { .. } => return tool_error("$disp is binary or not valid UTF-8"),
+        std.sys.IoError { kind, .. } => return tool_error("cannot read $disp: $kind"),
+    }
+    let lines: Vec<str> = split_lines(text)
+    let total: u64 = lines.len()
+    if total == 0u64 {
+        return ToolResult { ok: true, output: "[$disp is empty]", summary: "Read $disp", display: "", saved_chars: 0u64 }
+    }
+    let offset: u64 = args.offset ?? 1u64
+    if offset == 0u64 { return tool_error("offset is 1-based and must be at least 1") }
+    if offset > total { return tool_error("offset $offset is beyond the end of $disp ($total lines)") }
+    let limit: u64 = args.limit ?? ctx.read_default_lines
+    let take: u64 = std.num.clamp<u64>(if limit == 0u64 { ctx.read_default_lines } else { limit }, 1u64, ctx.read_max_lines)
+    let start: u64 = offset - 1u64
+    let end: u64 = std.num.min<u64>(start + take, total)
+    let selected: Vec<str> = lines.slice(start, end)
+    let body: str = std.text.join(selected, "\n")
+    let header: str = "[$disp lines ${start + 1u64}-$end of $total]\n"
+    let more: str = if end < total { "\n[more lines: call read with offset=${end + 1u64}]" } else { "" }
+    let full: str = "$header$body$more"
+    let (bounded, saved): (str, u64) = bound_output(full, ctx.max_output, "[read output truncated; request a smaller range with offset/limit]")
+    ToolResult { ok: true, output: bounded, summary: "Read $disp (${end - start} lines)", display: "", saved_chars: saved }
+}
+
+fn run_write(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Fs } {
+    let .Ok(args) = decode_args<WriteArgs>(raw) else { return tool_error("invalid arguments") }
+    let path: str = choose_path(args.file_path, args.path)
+    let .Some(content) = args.content else { return tool_error("content is required") }
+    if path.is_empty() { return tool_error("file_path is required") }
+    let abs: str = resolve_path(cwd, path)
+    let disp: str = short_path(cwd, abs.clone())
+    let old: str = try { std.sys.Fs.read_text(abs.clone())? } catch { _ => "" }
+    if try { std.sys.Fs.exists(abs.clone())? } catch { _ => false } {
+        if (try { std.sys.Fs.stat(abs.clone())? } catch { _ => return tool_error("cannot inspect $disp") }).kind is .Dir {
+            return tool_error("$disp is a directory")
+        }
+    }
+    let parent: str = try { std.path.parent(abs.clone())? } catch { std.NotFound { .. } => cwd }
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { kind, .. } => return tool_error("cannot create parent directory for $disp: $kind"),
+        }
+    }
+    try { std.sys.Fs.write_atomic(abs.clone(), content.clone())? } catch {
+        std.sys.IoError { kind, .. } => return tool_error("cannot write $disp: $kind"),
+    }
+    let lines: u64 = line_count(content.clone())
+    let summary: str = "Wrote $disp (${content.len} bytes, $lines lines)"
+    ToolResult { ok: true, output: summary.clone(), summary, display: old, saved_chars: 0u64 }
+}
+
+fn count_occurrences(text: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let next: Option<u64> = try { .Some(text.find_from(needle, pos)?) } catch { std.NotFound { .. } => .None }
+        match next {
+            .Some(at) => {
+                count += 1u64
+                pos = at + needle.len
+            },
+            .None => break,
+        }
+    }
+    count
+}
+
+fn replace_occurrences(text: str, old: str, new: str, all: bool) -> str {
+    let out: str = ""
+    if old.is_empty() { return text.clone() }
+    let pos: u64 = 0u64
+    let replaced: u64 = 0u64
+    loop {
+        let next: Option<u64> = try { .Some(text.find_from(old, pos)?) } catch { std.NotFound { .. } => .None }
+        match next {
+            .Some(at) => {
+                out.push(text[pos..at].clone())
+                out.push(new.clone())
+                pos = at + old.len
+                replaced += 1u64
+                if !all { break }
+            },
+            .None => break,
+        }
+    }
+    out.push(text[pos..].clone())
+    out
+}
+
+fn run_edit(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Fs } {
+    let .Ok(args) = decode_args<EditArgs>(raw) else { return tool_error("invalid arguments") }
+    let path: str = choose_path(args.file_path, args.path)
+    let .Some(old_string) = args.old_string else { return tool_error("old_string is required") }
+    let .Some(new_string) = args.new_string else { return tool_error("new_string is required") }
+    if path.is_empty() { return tool_error("file_path is required") }
+    if old_string.is_empty() { return tool_error("old_string must not be empty") }
+    if old_string == new_string { return tool_error("old_string and new_string are identical") }
+    let abs: str = resolve_path(cwd, path)
+    let disp: str = short_path(cwd, abs.clone())
+    let text: str = try { std.sys.Fs.read_text(abs.clone())? } catch {
+        std.sys.IoError { .. } => return tool_error("cannot read $disp"),
+        std.Malformed { .. } => return tool_error("$disp is binary or not valid UTF-8"),
+    }
+    let hits: u64 = count_occurrences(text.clone(), old_string.clone())
+    if hits == 0u64 { return tool_error("old_string was not found in $disp") }
+    if hits > 1u64 && !args.replace_all {
+        return tool_error("old_string occurs $hits times in $disp; add surrounding context or set replace_all=true")
+    }
+    let updated: str = replace_occurrences(text.clone(), old_string, new_string, args.replace_all)
+    try { std.sys.Fs.write_atomic(abs.clone(), updated.clone())? } catch {
+        std.sys.IoError { kind, .. } => return tool_error("cannot write $disp: $kind"),
+    }
+    let n: u64 = if args.replace_all { hits } else { 1u64 }
+    let suffix: str = if n == 1u64 { "" } else { "s" }
+    let summary: str = "Edited $disp ($n replacement$suffix)"
+    ToolResult { ok: true, output: summary.clone(), summary, display: text, saved_chars: 0u64 }
+}
+
+fn run_bash(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Process } {
+    let .Ok(args) = decode_args<BashArgs>(raw) else { return tool_error("invalid arguments") }
+    let .Some(command) = args.command else { return tool_error("command is required") }
+    if command.trim().is_empty() { return tool_error("command is required") }
+    let timeout_s: u64 = std.num.clamp<u64>(args.timeout ?? 120u64, 1u64, MAX_BASH_TIMEOUT_S)
+    let cmd: std.sys.Command = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, command.clone())
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, timeout_s * 1_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => return tool_error("cannot run command: $kind"),
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 255u8,
+    }
+    let combined: str = ""
+    if !out.stdout.trim().is_empty() {
+        combined.push(out.stdout.trim_end().clone())
+    }
+    if !out.stderr.trim().is_empty() {
+        if !combined.is_empty() { combined.push("\n") }
+        combined.push("[stderr]\n")
+        combined.push(out.stderr.trim_end().clone())
+    }
+    if out.timed_out {
+        if !combined.is_empty() { combined.push("\n") }
+        combined.push("[timed out after ${timeout_s}s]")
+    }
+    if combined.is_empty() { combined.push("(no output)") }
+    combined.push("\n[exit code $code]")
+    let (bounded, saved): (str, u64) = bound_tail(combined, ctx.max_output)
+    let ok: bool = code == 0u8 && !out.timed_out
+    let summary: str = if out.timed_out { "Command timed out" } else if ok { "Command succeeded" } else { "Command exited with code $code" }
+    ToolResult { ok, output: bounded, summary, display: "", saved_chars: saved }
+}
+
+// File walking shared by grep and glob
+
+fn is_ignored_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target" || name == "build" || name == "dist" || name == ".venv" || name == "venv" || name == "vendor" || name == ".next" || name == ".cache" || name == ".blood" || name == ".idea" || name == ".DS_Store"
+}
+
+fn join_rel(rel: str, name: str) -> str {
+    if rel.is_empty() { name.clone() } else { "$rel/$name" }
+}
+
+fn walk_collect(mut files: Vec<str>, dir: str, rel: str, include: Option<str>, depth: u64) needs { std.sys.Fs } {
+    if depth > 32u64 || files.len() >= 20_000u64 { return }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => return }
+    entries.sort_by { a: std.sys.DirEntry, b: std.sys.DirEntry => a.name.cmp(b.name) }
+    for entry in entries {
+        if files.len() >= 20_000u64 { return }
+        let name: str = entry.name.clone()
+        let child_rel: str = join_rel(rel, name.clone())
+        let child_abs: str = "$dir/$name"
+        if entry.kind is .Dir {
+            if name.starts_with(".") || is_ignored_dir(name.clone()) { continue }
+            walk_collect(mut files, child_abs, child_rel, include, depth + 1u64)
+        } else if entry.kind is .File {
+            if name.starts_with(".") { continue }
+            let keep: bool = match include {
+                .Some(pat) => glob_match(pat.clone(), name.clone()) || glob_match(pat.clone(), child_rel.clone()),
+                .None => true,
+            }
+            if keep { files.push(child_rel) }
+        }
+    }
+}
+
+/// Matches a path against a glob. `*` matches within one path segment, `**` crosses `/`, `?` one
+/// byte. Supports simple `{a,b}` alternatives at the top level.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    if pattern.contains("{") && pattern.contains("}") {
+        let open: u64 = try { pattern.find("{")? } catch { std.NotFound { .. } => return glob_match_simple(pattern.clone(), text.clone()) }
+        let close: u64 = try { pattern.find_from("}", open + 1u64)? } catch { std.NotFound { .. } => return glob_match_simple(pattern.clone(), text.clone()) }
+        let prefix: str = pattern[0..open].clone()
+        let suffix: str = pattern[close + 1u64..].clone()
+        let inside: str = pattern[open + 1u64..close].clone()
+        for part in inside.split(",") {
+            let expanded: str = "$prefix${part.trim()}$suffix"
+            if glob_match(expanded, text.clone()) { return true }
+        }
+        return false
+    }
+    glob_match_simple(pattern, text)
+}
+
+fn glob_match_simple(pattern: str, text: str) -> bool {
+    glob_at(pattern.clone(), 0u64, text.clone(), 0u64)
+}
+
+fn glob_at(pat: str, pi: u64, txt: str, ti: u64) -> bool {
+    if pi >= pat.len { return ti >= txt.len }
+    let pc: u8 = pat.byte(pi)
+    if pc == 42u8 { // '*'
+        let double: bool = pi + 1u64 < pat.len && pat.byte(pi + 1u64) == 42u8
+        let next_pi: u64 = if double { pi + 2u64 } else { pi + 1u64 }
+        // Collapse consecutive stars.
+        if next_pi < pat.len && pat.byte(next_pi) == 42u8 { return glob_at(pat, next_pi, txt, ti) }
+        // `**/` may match zero directories.
+        if double && next_pi < pat.len && pat.byte(next_pi) == 47u8 {
+            if glob_at(pat.clone(), next_pi + 1u64, txt.clone(), ti) { return true }
+        }
+        let k: u64 = ti
+        loop {
+            if glob_at(pat.clone(), next_pi, txt.clone(), k) { return true }
+            if k >= txt.len { return false }
+            if !double && txt.byte(k) == 47u8 { return false }
+            k += 1u64
+        }
+    }
+    if ti >= txt.len { return false }
+    if pc == 63u8 { // '?'
+        return txt.byte(ti) != 47u8 && glob_at(pat, pi + 1u64, txt, ti + 1u64)
+    }
+    return pc == txt.byte(ti) && glob_at(pat, pi + 1u64, txt, ti + 1u64)
+}
+
+fn run_grep(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Fs } {
+    let .Ok(args) = decode_args<GrepArgs>(raw) else { return tool_error("invalid arguments") }
+    let .Some(pattern) = args.pattern else { return tool_error("pattern is required") }
+    if pattern.is_empty() { return tool_error("pattern must not be empty") }
+    let matcher: regex.Matcher = try { regex.Matcher.compile(pattern.clone(), regex.CompileOptions {})? } catch {
+        regex.Refused { why, .. } => return tool_error("invalid regex: $why"),
+    }
+    let root_arg: str = args.path ?? "."
+    let abs: str = resolve_path(cwd, root_arg)
+    let limit: u64 = std.num.clamp<u64>(args.max_results ?? 100u64, 1u64, MAX_GREP_RESULTS)
+    let files: Vec<str> = []
+    let base_for_rel: str = abs.clone()
+    let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs.clone())?) } catch { _ => .None }
+    let .Some(st) = stat else { return tool_error("path not found: ${short_path(cwd, abs.clone())}") }
+    let single: bool = st.kind is .File
+    if single {
+        files.push(short_path(cwd, abs.clone()))
+    } else if st.kind is .Dir {
+        walk_collect(mut files, abs.clone(), "", args.include, 0u64)
+    } else {
+        return tool_error("not a file or directory: ${short_path(cwd, abs.clone())}")
+    }
+    let lines: Vec<str> = []
+    let truncated: bool = false
+    for rel in files {
+        if lines.len() >= limit { truncated = true; break }
+        let full: str = if single { abs.clone() } else { "$base_for_rel/$rel" }
+        let info: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full.clone())?) } catch { _ => .None }
+        let .Some(fi) = info else { continue }
+        if fi.len > MAX_GREP_FILE_BYTES { continue }
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(full.clone())?) } catch { _ => .None }
+        let .Some(content) = text else { continue }
+        let file_lines: Vec<str> = split_lines(content)
+        for i in 0..file_lines.len() {
+            if lines.len() >= limit { truncated = true; break }
+            let line: str = file_lines[i].clone()
+            if regex.is_match(matcher, line.clone()) {
+                let trimmed: str = clip(line.trim().clone(), MAX_GREP_LINE_CHARS)
+                lines.push("$rel:${i + 1u64}:$trimmed")
+            }
+        }
+    }
+    let body: str = if lines.is_empty() { "No matches." } else { std.text.join(lines, "\n") }
+    let more: str = if truncated { "\n[results capped at $limit; narrow the pattern, include or path]" } else { "" }
+    let full_out: str = "$body$more"
+    let (bounded, saved): (str, u64) = bound_output(full_out, ctx.max_output, "[grep output truncated; narrow the search]")
+    let count: u64 = lines.len()
+    let suffix: str = if count == 1u64 { "" } else { "es" }
+    ToolResult { ok: true, output: bounded, summary: "Found $count match$suffix", display: "", saved_chars: saved }
+}
+
+fn base_name(path: str) -> str {
+    let last: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let next: Option<u64> = try { .Some(path.find_from("/", pos)?) } catch { std.NotFound { .. } => .None }
+        match next {
+            .Some(at) => {
+                last = at + 1u64
+                pos = at + 1u64
+            },
+            .None => break,
+        }
+    }
+    if last >= path.len { path.clone() } else { path[last..].clone() }
+}
+
+fn run_glob(ctx: ToolContext, cwd: str, raw: str) -> ToolResult needs { std.sys.Fs } {
+    let .Ok(args) = decode_args<GlobArgs>(raw) else { return tool_error("invalid arguments") }
+    let .Some(pattern_arg) = args.pattern else { return tool_error("pattern is required") }
+    if pattern_arg.is_empty() { return tool_error("pattern must not be empty") }
+    let pattern: str = if pattern_arg.starts_with("./") { pattern_arg[2..].clone() } else { pattern_arg.clone() }
+    let root_arg: str = args.path ?? "."
+    let abs: str = resolve_path(cwd, root_arg)
+    let stat: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(abs.clone())?) } catch { _ => .None }
+    let .Some(st) = stat else { return tool_error("path not found: ${short_path(cwd, abs.clone())}") }
+    if !(st.kind is .Dir) { return tool_error("glob path must be a directory") }
+    let files: Vec<str> = []
+    walk_collect(mut files, abs.clone(), "", Option.None, 0u64)
+    let matches: Vec<str> = []
+    for rel in files {
+        if matches.len() >= MAX_GLOB_RESULTS { break }
+        let name: str = base_name(rel.clone())
+        let has_slash: bool = (try { rel.find("/")? } catch { std.NotFound { .. } => rel.len }) < rel.len
+        let hit: bool = if has_slash { glob_match(pattern.clone(), rel.clone()) } else { glob_match(pattern.clone(), name.clone()) || glob_match(pattern.clone(), rel.clone()) }
+        if hit { matches.push(rel.clone()) }
+    }
+    let truncated: bool = matches.len() >= MAX_GLOB_RESULTS
+    let body: str = if matches.is_empty() { "No files match." } else { std.text.join(matches, "\n") }
+    let more: str = if truncated { "\n[results capped at $MAX_GLOB_RESULTS]" } else { "" }
+    let full_out: str = "$body$more"
+    let (bounded, saved): (str, u64) = bound_output(full_out, ctx.max_output, "[glob output truncated; narrow the pattern]")
+    let count: u64 = matches.len()
+    let suffix: str = if count == 1u64 { "" } else { "s" }
+    ToolResult { ok: true, output: bounded, summary: "Found $count file$suffix", display: "", saved_chars: saved }
+}
+
+/// Executes a tool without UI/permission handling. The caller must check permissions first.
+pub fn execute_tool(ctx: ToolContext, cwd: str, call: ToolCall) -> ToolResult needs { std.sys.Fs, std.sys.Process } {
+    if ctx.mode == "plan" && (call.name == TOOL_WRITE || call.name == TOOL_EDIT || call.name == TOOL_BASH) {
+        return tool_error("plan mode is read-only; switch to build mode to modify files or run commands")
+    }
+    match call.name {
+        "read" => run_read(ctx, cwd, call.arguments),
+        "write" => run_write(ctx, cwd, call.arguments),
+        "edit" => run_edit(ctx, cwd, call.arguments),
+        "bash" => run_bash(ctx, cwd, call.arguments),
+        "grep" => run_grep(ctx, cwd, call.arguments),
+        "glob" => run_glob(ctx, cwd, call.arguments),
+        _ => tool_error("unknown tool \"${call.name}\"; available: read, write, edit, bash, grep, glob"),
+    }
+}
+
+/// Returns the replacement text shown as an ACP diff after an edit/write, or "" otherwise.
+pub fn diff_new_text(cwd: str, call: ToolCall, result: ToolResult) -> (str, str) needs { std.sys.Fs } {
+    if !result.ok { return ("", "") }
+    if call.name == TOOL_WRITE {
+        let .Ok(args) = decode_args<WriteArgs>(call.arguments) else { return ("", "") }
+        let .Some(content) = args.content else { return ("", "") }
+        return (result.display.clone(), content)
+    }
+    if call.name == TOOL_EDIT {
+        let .Ok(args) = decode_args<EditArgs>(call.arguments) else { return ("", "") }
+        let path: str = choose_path(args.file_path, args.path)
+        let abs: str = resolve_path(cwd, path)
+        let new_text: str = try { std.sys.Fs.read_text(abs.clone())? } catch { _ => "" }
+        return (result.display.clone(), new_text)
+    }
+    ("", "")
+}

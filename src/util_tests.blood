@@ -1,0 +1,38 @@
+namespace vein
+
+test "hex formatting" {
+    assert hex_u64(0u64) == "0"
+    assert hex_u64(255u64) == "ff"
+    let n: u64 = 0x1234abcd
+    assert hex_u64(n) == "1234abcd"
+}
+
+test "clip respects utf8 boundaries" {
+    let s: str = "привет мир"
+    let cut: str = clip(s, 3u64)
+    assert cut.len <= 3u64
+    let tail: str = tail_clip(s, 3u64)
+    assert tail.len <= 3u64
+    assert clip("abc", 10u64) == "abc"
+    assert tail_clip("abcdef", 3u64) == "def"
+}
+
+test "token estimate" {
+    assert estimate_tokens("") == 0u64
+    assert estimate_tokens("abcd") == 1u64
+    assert estimate_tokens("abcde") == 2u64
+}
+
+test "parse integers" {
+    assert parse_u64("42") == .Some(42u64)
+    assert parse_u64("nope").is_none()
+}
+
+test "path resolving" {
+    provide { std.sys.Env.Empty } {
+        assert resolve_path("/work", "src/a.blood") == "/work/src/a.blood"
+        assert resolve_path("/work", "/etc/hosts") == "/etc/hosts"
+        assert join_path("/work/", "a") == "/work/a"
+        assert join_path("/work", "a/../b") == "/work/b"
+    }
+}

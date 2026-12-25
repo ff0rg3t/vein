@@ -1,0 +1,172 @@
+/// The provider-neutral agent loop: stream a completion, run requested tools with approvals,
+/// feed bounded results back, and stop when the model answers without tool calls.
+namespace vein
+
+pub const MAX_TURN_STEPS: u64 = 32u64;
+
+@derive(std.Eq)
+pub struct TurnOutcome {
+    pub history: Vec<Message>,
+    pub assistant_text: str,
+    pub stop_reason: str,
+    pub usage: Usage,
+    pub saved_chars: u64,
+    pub iterations: u64,
+    pub error: Option<str>,
+    pub context_tokens: u64,
+}
+
+fn outcome_error(history: Vec<Message>, text: str, message: str, usage: Usage, saved_chars: u64, iterations: u64, context_tokens: u64) -> TurnOutcome {
+    TurnOutcome {
+        history: history.clone(),
+        assistant_text: text.clone(),
+        stop_reason: "error".clone(),
+        usage: usage.clone(),
+        saved_chars,
+        iterations,
+        error: Option.Some(message.clone()),
+        context_tokens,
+    }
+}
+
+fn outcome_stop(history: Vec<Message>, text: str, stop_reason: str, usage: Usage, saved_chars: u64, iterations: u64, context_tokens: u64) -> TurnOutcome {
+    TurnOutcome {
+        history: history.clone(),
+        assistant_text: text.clone(),
+        stop_reason: stop_reason.clone(),
+        usage: usage.clone(),
+        saved_chars,
+        iterations,
+        error: Option.None,
+        context_tokens,
+    }
+}
+
+fn denied_tool_result(reason: str, summary: str) -> ToolResult {
+    ToolResult { ok: false, output: "Error: $reason", summary: summary.clone(), display: "", saved_chars: 0u64 }
+}
+
+/// Runs one user turn to completion. `history` does not contain the system prompt; the new user
+/// message is appended here. Tool calls run sequentially so approvals and results stay in a
+/// deterministic order. Every assistant tool call gets a matching tool result, even on cancel,
+/// so the saved history remains valid for both OpenAI and Anthropic wire formats.
+pub fn run_turn(ui: Ui, cfg: Config, rm: ResolvedModel, key: str, bearer: bool, cwd: str, mode: str, history: Vec<Message>, user_text: str, cancel: std.tasks.CancelToken)
+    -> TurnOutcome
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let hist: Vec<Message> = history.clone()
+    hist.push(Message.user(user_text))
+    let effective_mode: str = if mode == "plan" { "plan".clone() } else { "build".clone() }
+    let system: str = system_prompt(cwd, cfg.clone(), effective_mode.clone())
+    let tools: Vec<ToolSpec> = tool_specs(effective_mode.clone())
+    let ctx: ToolContext = ToolContext {
+        mode: effective_mode.clone(),
+        max_output: cfg.max_tool_output_chars,
+        read_default_lines: cfg.read_default_lines,
+        read_max_lines: cfg.read_max_lines,
+    }
+    let all_text: str = ""
+    let total_usage: Usage = Usage {}
+    let saved: u64 = 0u64
+    let last_context_tokens: u64 = 0u64
+    let steps: u64 = 0u64
+
+    loop {
+        if cancel.is_cancelled() {
+            return outcome_stop(hist, all_text.clone(), "cancelled", total_usage.clone(), saved, steps, last_context_tokens)
+        }
+        if steps >= MAX_TURN_STEPS {
+            return outcome_error(hist, all_text.clone(), "turn stopped after $MAX_TURN_STEPS model calls", total_usage.clone(), saved, steps, last_context_tokens)
+        }
+        let prepared: PreparedContext = prepare_context(system.clone(), hist.clone(), cfg.clone(), tools.clone())
+        last_context_tokens = prepared.estimated_tokens
+        saved += prepared.saved_chars
+        let completion_result: Result<Completion, Failure> = complete(ui, cfg.clone(), rm.clone(), key.clone(), bearer, prepared.messages.clone(), tools.clone(), cancel, prepared.estimated_tokens)
+        steps += 1u64
+        let completion: Completion = match completion_result {
+            .Ok(c) => c,
+            .Err(f) => {
+                if f.cancelled {
+                    return outcome_stop(hist, all_text.clone(), "cancelled", total_usage.clone(), saved, steps, last_context_tokens)
+                }
+                return outcome_error(hist, all_text.clone(), f.message.clone(), total_usage.clone(), saved, steps, last_context_tokens)
+            },
+        }
+        total_usage = total_usage.add(completion.usage.clone())
+        if !completion.text.is_empty() {
+            all_text.push(completion.text.clone())
+        }
+        if completion.tool_calls.len() == 0u64 {
+            if !completion.text.is_empty() {
+                hist.push(Message.assistant(completion.text.clone(), []))
+            }
+            let stop: str = if completion.stop_reason == "max_tokens" || completion.stop_reason == "refusal" { completion.stop_reason.clone() } else { "end_turn".clone() }
+            return outcome_stop(hist, all_text.clone(), stop, total_usage.clone(), saved, steps, last_context_tokens)
+        }
+
+        let tcalls: Vec<ToolCall> = completion.tool_calls.clone()
+        hist.push(Message.assistant(completion.text.clone(), tcalls.clone()))
+        let cancelled_mid: bool = false
+        for i in 0..tcalls.len() {
+            let call: ToolCall = tcalls[i].clone()
+            if cancel.is_cancelled() {
+                hist.push(Message.tool(call.id.clone(), call.name.clone(), "Error: cancelled by user".clone()))
+                cancelled_mid = true
+                continue
+            }
+            let preview: ToolPreview = preview_tool(ctx.clone(), cwd, call.clone())
+            ui.tool_call(call.clone(), preview.clone())
+            if !preview.error.is_empty() {
+                let r: ToolResult = ToolResult { ok: false, output: "Error: ${preview.error}", summary: preview.error.clone(), display: "", saved_chars: 0u64 }
+                ui.tool_finished(call.clone(), preview.clone(), false, r.summary.clone(), "", "", 0u64)
+                hist.push(Message.tool(call.id.clone(), call.name.clone(), r.output.clone()))
+                continue
+            }
+            if preview.mutation {
+                if effective_mode == "plan" {
+                    let r: ToolResult = denied_tool_result("plan mode is read-only; switch to build mode to modify files or run commands", "Blocked in plan mode")
+                    ui.tool_finished(call.clone(), preview.clone(), false, r.summary.clone(), "", "", 0u64)
+                    hist.push(Message.tool(call.id.clone(), call.name.clone(), r.output.clone()))
+                    continue
+                }
+                let allowed: bool = ui.approve(call.clone(), preview.clone(), Option.Some(cancel))
+                if !allowed {
+                    let stopped_now: bool = cancel.is_cancelled()
+                    let reason: str = if stopped_now { "cancelled by user" } else { "permission denied by user" }
+                    let summary: str = if stopped_now { "Cancelled" } else { "Permission denied" }
+                    let r: ToolResult = denied_tool_result(reason, summary)
+                    ui.tool_finished(call.clone(), preview.clone(), false, r.summary.clone(), "", "", 0u64)
+                    hist.push(Message.tool(call.id.clone(), call.name.clone(), r.output.clone()))
+                    if stopped_now { cancelled_mid = true }
+                    continue
+                }
+            }
+            ui.tool_running(call.clone(), preview.clone())
+            let result: ToolResult = execute_tool(ctx.clone(), cwd, call.clone())
+            let (old_text, new_text): (str, str) = if result.ok { diff_new_text(cwd, call.clone(), result.clone()) } else { ("", "") }
+            ui.tool_finished(call.clone(), preview.clone(), result.ok, result.summary.clone(), old_text, new_text, result.saved_chars)
+            saved += result.saved_chars
+            hist.push(Message.tool(call.id.clone(), call.name.clone(), result.output.clone()))
+        }
+        if cancelled_mid || cancel.is_cancelled() {
+            return outcome_stop(hist, all_text.clone(), "cancelled", total_usage.clone(), saved, steps, last_context_tokens)
+        }
+    }
+}
+
+/// Compact one-line stat summary for the CLI.
+pub fn format_turn_stats(outcome: TurnOutcome, context_window: u64) -> str {
+    let parts: str = ""
+    parts.push("${outcome.usage.input_tokens} in / ${outcome.usage.output_tokens} out tokens")
+    if outcome.usage.cache_read_tokens > 0u64 {
+        parts.push(" · ${outcome.usage.cache_read_tokens} cached")
+    }
+    if outcome.saved_chars > 0u64 {
+        parts.push(" · ~${outcome.saved_chars / 4u64} tokens saved")
+    }
+    parts.push(" · context ~${outcome.context_tokens}/$context_window")
+    if outcome.iterations > 1u64 {
+        parts.push(" · ${outcome.iterations} model calls")
+    }
+    parts
+}

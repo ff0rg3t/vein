@@ -1,0 +1,107 @@
+namespace vein
+
+test "system prompt is compact and carries project instructions" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/work") ?? ()
+        std.sys.write_text("/work/AGENTS.md", "Use tabs.\nRun tests before finishing.\n") ?? ()
+        let cfg: Config = default_config()
+        cfg.agents_md_chars = 6000u64
+        let prompt: str = system_prompt("/work", cfg, "build")
+        assert prompt.contains("You are vein, a coding agent working in /work.")
+        assert prompt.contains("Project instructions (AGENTS.md):")
+        assert prompt.contains("Use tabs.")
+        assert !prompt.contains("Mode: plan")
+        let plan: str = system_prompt("/work", cfg, "plan")
+        assert plan.contains("Mode: plan (read-only)")
+    }
+}
+
+test "small conversation fits unchanged" {
+    let cfg: Config = default_config()
+    let hist: Vec<Message> = [Message.user("hello"), Message.assistant("hi", [])]
+    let got: PreparedContext = prepare_context("be brief", hist, cfg, [])
+    assert got.messages.len() == 3u64
+    assert got.messages[0u64].role == ROLE_SYSTEM
+    assert got.messages[1u64].content == "hello"
+    assert got.saved_chars == 0u64
+    assert got.dropped_messages == 0u64
+}
+
+fn long_tool_history() -> Vec<Message> {
+    let hist: Vec<Message> = [Message.user("fix the failing test")]
+    for i in 0u64..6u64 {
+        let id: str = "call_$i"
+        let call: ToolCall = ToolCall { id: id.clone(), name: "read", arguments: r#"{"file_path":"big.txt"}"# }
+        hist.push(Message.assistant("", [call]))
+        let xs: str = "x".repeat(1000u64)
+        let body: str = "$xs$i"
+        hist.push(Message.tool(id, "read", body))
+    }
+    hist
+}
+
+test "old tool output is pruned before dropping turns" {
+    let cfg: Config = default_config()
+    cfg.keep_recent_tool_results = 2u64
+    let hist: Vec<Message> = long_tool_history()
+    let full_est: u64 = 8u64 + estimate_tokens("be brief") + estimate_conversation("", hist.clone(), 0u64)
+    cfg.max_input_tokens = full_est - 500u64
+    let got: PreparedContext = prepare_context("be brief", hist, cfg, [])
+    assert got.pruned_tool_results == 4u64
+    assert got.dropped_messages == 0u64
+    assert got.saved_chars > 0u64
+    assert got.estimated_tokens <= full_est - 500u64
+    // First user message is still there, so no turn was dropped.
+    assert got.messages[1u64].role == ROLE_USER
+    // Most recent two tool results stay verbatim (1001 chars each).
+    let tool_msgs: Vec<Message> = []
+    for m in got.messages { if m.role == ROLE_TOOL { tool_msgs.push(m.clone()) } }
+    assert tool_msgs.len() == 6u64
+    assert tool_msgs[4u64].content.len == 1001u64
+    assert tool_msgs[5u64].content.len == 1001u64
+    assert tool_msgs[0u64].content.starts_with("[older tool output:")
+}
+
+test "whole old turns are dropped with a compact note" {
+    let cfg: Config = default_config()
+    cfg.keep_recent_tool_results = 0u64
+    let a: str = "a".repeat(2000u64)
+    let b: str = "b".repeat(2000u64)
+    let c: str = "c".repeat(2000u64)
+    let hist: Vec<Message> = [
+        Message.user("first request $a"),
+        Message.assistant("first answer $b", []),
+        Message.user("second request $c"),
+        Message.assistant("second answer", []),
+        Message.user("latest request"),
+    ]
+    // Enough for the last two turns, not the first one.
+    let tail: Vec<Message> = hist.slice(2u64, hist.len())
+    let need: u64 = 8u64 + estimate_tokens("sys") + estimate_conversation("", tail, 0u64) + 80u64
+    cfg.max_input_tokens = need
+    let got: PreparedContext = prepare_context("sys", hist, cfg, [])
+    assert got.dropped_messages == 2u64
+    assert got.estimated_tokens <= need
+    assert got.messages[1u64].role == ROLE_USER
+    assert got.messages[1u64].content.starts_with("[Earlier conversation pruned")
+    assert got.messages[1u64].content.contains("latest request") || got.messages.len() > 2u64
+    let last: Message = got.messages[got.messages.len() - 1u64].clone()
+    assert last.content == "latest request"
+}
+
+test "extreme budget clips content and keeps the latest user turn" {
+    let cfg: Config = default_config()
+    cfg.max_input_tokens = 180u64
+    let z: str = "z".repeat(5000u64)
+    let y: str = "y".repeat(5000u64)
+    let hist: Vec<Message> = [
+        Message.user("old $z"),
+        Message.assistant("old answer", []),
+        Message.user("new $y"),
+    ]
+    let got: PreparedContext = prepare_context("sys", hist, cfg, [])
+    assert got.dropped_messages == 2u64
+    assert got.estimated_tokens <= 180u64
+    assert got.messages[1u64].role == ROLE_USER
+    assert got.messages[1u64].content.len < 1000u64
+}

@@ -1,0 +1,31 @@
+namespace vein
+
+test "jsonrpc envelopes keep raw ids and payloads" {
+    let ok: str = encode_result("0", r#"{"sessionId":"s1"}"#)
+    assert ok == r#"{"jsonrpc":"2.0","id":0,"result":{"sessionId":"s1"}}"#
+    let note: str = encode_notification("session/update", r#"{"x":1}"#)
+    assert note == r#"{"jsonrpc":"2.0","method":"session/update","params":{"x":1}}"#
+    let req: str = encode_request(5u64, "session/request_permission", r#"{"a":true}"#)
+    assert req == r#"{"jsonrpc":"2.0","id":5,"method":"session/request_permission","params":{"a":true}}"#
+    let err: str = encode_error("9", -32601, "method not found")
+    assert err == r#"{"jsonrpc":"2.0","id":9,"error":{"code":-32601,"message":"method not found"}}"#
+}
+
+test "parse inbound requests responses and notifications" {
+    let .Ok(req) = parse_envelope(r#"{"jsonrpc":"2.0","id":"abc","method":"initialize","params":{"protocolVersion":1}}"#) else { assert(false); return }
+    assert req.id == "\"abc\""
+    assert req.method == "initialize"
+    assert req.params == r#"{"protocolVersion":1}"#
+    assert req.result == "" && req.error == ""
+    let .Ok(note) = parse_envelope(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}"#) else { assert(false); return }
+    assert note.id == ""
+    assert note.method == "session/cancel"
+    let .Ok(resp) = parse_envelope(r#"{"jsonrpc":"2.0","id":3,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}"#) else { assert(false); return }
+    assert id_as_u64(resp.id.clone()) == .Some(3u64)
+    assert resp.result.contains("allow")
+}
+
+test "malformed jsonrpc is rejected" {
+    let r: Result<Envelope, std.json.Bad> = parse_envelope("{oops")
+    assert r.is_err()
+}

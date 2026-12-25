@@ -1,0 +1,891 @@
+/// Model providers. Two wire formats cover the ecosystem: OpenAI-compatible chat completions
+/// (OpenAI, OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, Gemini's compat endpoint, Ollama,
+/// LM Studio and custom gateways) and Anthropic's native Messages API with prompt caching.
+namespace vein
+
+// ---------- Shared helpers ----------
+
+fn fail_cancelled() -> Failure {
+    let f: Failure = Failure.of("cancelled")
+    f.cancelled = true
+    f
+}
+
+fn is_local_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
+}
+
+/// Resolves the provider credential from the environment. Never returns an error message that
+/// contains a key.
+fn resolve_credentials(rm: ResolvedModel) -> Result<(str, bool), Failure> needs { std.sys.Env } {
+    let key: str = ""
+    if !rm.api_key_env.is_empty() {
+        match std.sys.Env.var(rm.api_key_env.clone()) {
+            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
+            .None => (),
+        }
+    }
+    let bearer: bool = false
+    if key.is_empty() && rm.kind == "anthropic" {
+        match std.sys.Env.var("ANTHROPIC_AUTH_TOKEN") {
+            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone(); bearer = true },
+            .None => (),
+        }
+        if key.is_empty() {
+            match std.sys.Env.var("ANTHROPIC_API_KEY") {
+                .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
+                .None => (),
+            }
+        }
+    }
+    if key.is_empty() && !rm.api_key_env.is_empty() && !is_local_url(rm.base_url.clone()) {
+        let env_name: str = if rm.api_key_env.is_empty() { "ANTHROPIC_API_KEY".clone() } else { rm.api_key_env.clone() }
+        return .Err(Failure.of("missing API key for ${rm.provider_id}: set $env_name in the environment"))
+    }
+    if rm.kind == "anthropic" && !rm.base_url.contains("anthropic.com") && !key.is_empty() {
+        bearer = true
+    }
+    .Ok((key, bearer))
+}
+
+fn trim_trailing_slash(s: str) -> str {
+    let end: u64 = s.len
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+fn endpoint_url(rm: ResolvedModel) -> str {
+    let base: str = trim_trailing_slash(rm.base_url.trim_end().clone())
+    if rm.kind == "anthropic" {
+        if base.ends_with("/messages") { return base }
+        if base.ends_with("/v1") { return "$base/messages" }
+        return "$base/v1/messages"
+    }
+    if base.ends_with("/chat/completions") { return base }
+    "$base/chat/completions"
+}
+
+fn add_header(move req: http.ClientRequest, name: str, value: str) -> Result<http.ClientRequest, Failure> {
+    try { .Ok(req.with_header(name.clone(), value.clone())?) } catch { _ => .Err(Failure.of("invalid HTTP header for provider: $name")) }
+}
+
+fn add_bearer(move req: http.ClientRequest, token: str) -> Result<http.ClientRequest, Failure> {
+    try { .Ok(req.with_bearer(token.clone())?) } catch { _ => .Err(Failure.of("provider API key is not a valid HTTP header value")) }
+}
+
+/// Sends the JSON body and returns an open streaming response. Errors are mapped without echoing
+/// request headers, so API keys never appear in failure text.
+fn post_json_stream(rm: ResolvedModel, key: str, bearer: bool, body: str, cancel: std.tasks.CancelToken, stream: bool) -> Result<http.HttpStream, Failure>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let url: str = endpoint_url(rm.clone())
+    let req: http.ClientRequest = http.ClientRequest.post(url.clone()).with_json_body(body.clone())
+    req = add_header(move req, "Accept", if stream { "text/event-stream" } else { "application/json" })?
+    if rm.kind == "anthropic" {
+        req = add_header(move req, "anthropic-version", "2023-06-01")?
+        if rm.base_url.contains("anthropic.com") {
+            req = add_header(move req, "anthropic-beta", "prompt-caching-2024-07-31")?
+        }
+        if !key.is_empty() {
+            if bearer {
+                req = add_bearer(move req, key)?
+            } else {
+                req = add_header(move req, "x-api-key", key)?
+            }
+        }
+    } else if !key.is_empty() {
+        req = add_bearer(move req, key)?
+    }
+    for h in rm.headers {
+        req = add_header(move req, h.name.clone(), h.value.clone())?
+    }
+    let timeout: u64 = if rm.timeout_ms == 0u64 { 600_000u64 } else { rm.timeout_ms }
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 15_000u64, headers_ms: timeout, total_ms: 0u64, idle_ms: timeout })
+    let scfg: http.StreamConfig = http.StreamConfig { allow_http: true, allow_private_ips: true }
+    try {
+        .Ok(http.HttpStream.open_with_cancel(req, scfg, cancel)?)
+    } catch {
+        e => .Err(map_http_error(e)),
+    }
+}
+
+fn map_http_error(e: http.ClientError) -> Failure {
+    let detail: str = http.ClientError.describe(e.clone())
+    let lowered: str = std.text.lower(detail.clone())
+    let f: Failure = Failure.of(if lowered.contains("cancelled") {
+        "cancelled"
+    } else if lowered.contains("timed out") || lowered.contains("timeout") {
+        "request to the model provider timed out"
+    } else {
+        "model provider request failed: $detail"
+    })
+    f.cancelled = lowered.contains("cancelled")
+    f.retryable = lowered.contains("timed out") || lowered.contains("timed out") || lowered.contains("connection") || lowered.contains("network")
+    f
+}
+
+@derive(std.Json)
+struct ProviderErrorBody {
+    error: Option<ProviderErrorInfo> = Option.None,
+    message: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct ProviderErrorInfo {
+    message: Option<str> = Option.None,
+    @std.Json(rename: "type") kind: Option<str> = Option.None,
+    code: Option<str> = Option.None,
+}
+
+fn api_error_text(body: str) -> str {
+    if body.trim().is_empty() { return "" }
+    let parsed: Option<ProviderErrorBody> = try { .Some(std.json.decode<ProviderErrorBody>(body.clone())?) } catch { _ => .None }
+    if parsed is .Some(p) {
+        if p.error is .Some(e) {
+            if e.message is .Some(m) { if !m.is_empty() { return m.clone() } }
+        }
+        if p.message is .Some(m) { if !m.is_empty() { return m.clone() } }
+    }
+    clip(body.trim().clone(), 400u64)
+}
+
+fn status_failure(status: u16, body: str) -> Failure {
+    let detail: str = api_error_text(body.clone())
+    let message: str = if detail.is_empty() { "model provider returned HTTP $status" } else { "model provider error ($status): $detail" }
+    let f: Failure = Failure.of(message)
+    f.retryable = status == 408u16 || status == 409u16 || status == 429u16 || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16 || status == 529u16
+    f.usage_limit = status == 429u16 || status == 402u16
+    f
+}
+
+// ---------- OpenAI-compatible wire format ----------
+
+@derive(std.Json)
+struct OaFunctionCall {
+    name: str,
+    arguments: str = "{}",
+}
+
+@derive(std.Json)
+struct OaToolCallOut {
+    id: str,
+    @std.Json(rename: "type") kind: str,
+    function: OaFunctionCall,
+}
+
+@derive(std.Json)
+struct OaMessageOut {
+    role: str,
+    @std.Json(omit_empty: true) content: str = "",
+    @std.Json(omit_empty: true, rename: "tool_calls") tool_calls: Vec<OaToolCallOut> = [],
+    @std.Json(omit_empty: true, rename: "tool_call_id") tool_call_id: str = "",
+}
+
+@derive(std.Json)
+struct OaFunctionDef {
+    name: str,
+    description: str,
+    @std.Json(raw: true) parameters: str,
+}
+
+@derive(std.Json)
+struct OaToolOut {
+    @std.Json(rename: "type") kind: str,
+    function: OaFunctionDef,
+}
+
+@derive(std.Json)
+struct OaRequest {
+    model: str,
+    messages: Vec<OaMessageOut>,
+    @std.Json(omit_empty: true) tools: Vec<OaToolOut> = [],
+    @std.Json(omit_empty: true, rename: "tool_choice") tool_choice: Option<str> = Option.None,
+    @std.Json(omit_empty: true, rename: "max_tokens") max_tokens: Option<u64> = Option.None,
+    @std.Json(omit_empty: true) temperature: Option<f64> = Option.None,
+    stream: bool,
+}
+
+@derive(std.Json)
+struct OaUsageDetails {
+    cached_tokens: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+struct OaUsage {
+    prompt_tokens: Option<u64> = Option.None,
+    completion_tokens: Option<u64> = Option.None,
+    total_tokens: Option<u64> = Option.None,
+    prompt_tokens_details: Option<OaUsageDetails> = Option.None,
+    prompt_cache_hit_tokens: Option<u64> = Option.None,
+    prompt_cache_miss_tokens: Option<u64> = Option.None,
+}
+
+fn oa_messages(messages: Vec<Message>) -> Vec<OaMessageOut> {
+    let out: Vec<OaMessageOut> = []
+    for m in messages {
+        if m.role == ROLE_ASSISTANT {
+            let calls: Vec<OaToolCallOut> = []
+            for tc in m.tool_calls {
+                let args: str = if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.clone() }
+                calls.push(OaToolCallOut { id: tc.id.clone(), kind: "function".clone(), function: OaFunctionCall { name: tc.name.clone(), arguments: args } })
+            }
+            if m.content.is_empty() && calls.len() == 0u64 { continue }
+            out.push(OaMessageOut { role: ROLE_ASSISTANT.clone(), content: m.content.clone(), tool_calls: calls, tool_call_id: "" })
+        } else if m.role == ROLE_TOOL {
+            out.push(OaMessageOut { role: ROLE_TOOL.clone(), content: m.content.clone(), tool_calls: [], tool_call_id: m.tool_call_id.clone() })
+        } else if m.role == ROLE_SYSTEM || m.role == ROLE_USER {
+            out.push(OaMessageOut { role: m.role.clone(), content: m.content.clone(), tool_calls: [], tool_call_id: "" })
+        }
+    }
+    out
+}
+
+fn oa_request(cfg: Config, rm: ResolvedModel, messages: Vec<Message>, tools: Vec<ToolSpec>, stream: bool) -> OaRequest {
+    let outs: Vec<OaToolOut> = []
+    for t in tools {
+        outs.push(OaToolOut {
+            kind: "function".clone(),
+            function: OaFunctionDef { name: t.name.clone(), description: t.description.clone(), parameters: t.parameters.clone() },
+        })
+    }
+    OaRequest {
+        model: rm.model.clone(),
+        messages: oa_messages(messages),
+        tools: outs.clone(),
+        tool_choice: if outs.len() > 0u64 { Option.Some("auto".clone()) } else { Option.None },
+        max_tokens: Option.Some(cfg.max_tokens),
+        temperature: if cfg.temperature < 0.0 { Option.None } else { Option.Some(cfg.temperature) },
+        stream,
+    }
+}
+
+@derive(std.Json)
+struct OaRespFunction {
+    name: Option<str> = Option.None,
+    arguments: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct OaRespToolCall {
+    id: Option<str> = Option.None,
+    @std.Json(rename: "type") kind: Option<str> = Option.None,
+    function: Option<OaRespFunction> = Option.None,
+}
+
+@derive(std.Json)
+struct OaRespMessage {
+    content: Option<str> = Option.None,
+    reasoning_content: Option<str> = Option.None,
+    reasoning: Option<str> = Option.None,
+    tool_calls: Option<Vec<OaRespToolCall>> = Option.None,
+}
+
+@derive(std.Json)
+struct OaChoice {
+    message: Option<OaRespMessage> = Option.None,
+    finish_reason: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct OaResponse {
+    choices: Vec<OaChoice> = [],
+    usage: Option<OaUsage> = Option.None,
+    error: Option<ProviderErrorInfo> = Option.None,
+}
+
+@derive(std.Json)
+struct OaDeltaFunction {
+    name: Option<str> = Option.None,
+    arguments: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct OaToolDelta {
+    index: Option<u64> = Option.None,
+    id: Option<str> = Option.None,
+    @std.Json(rename: "type") kind: Option<str> = Option.None,
+    function: Option<OaDeltaFunction> = Option.None,
+}
+
+@derive(std.Json)
+struct OaDelta {
+    content: Option<str> = Option.None,
+    reasoning_content: Option<str> = Option.None,
+    reasoning: Option<str> = Option.None,
+    tool_calls: Vec<OaToolDelta> = [],
+}
+
+@derive(std.Json)
+struct OaChunkChoice {
+    delta: Option<OaDelta> = Option.None,
+    finish_reason: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct OaChunk {
+    choices: Vec<OaChunkChoice> = [],
+    usage: Option<OaUsage> = Option.None,
+    error: Option<ProviderErrorInfo> = Option.None,
+}
+
+struct OaAccumTool {
+    id: str,
+    name: str,
+    arguments: str,
+}
+
+fn oa_usage(u: OaUsage, input_est: u64, output_est: u64) -> Usage {
+    let input: u64 = u.prompt_tokens ?? input_est
+    let output: u64 = u.completion_tokens ?? output_est
+    let cached: u64 = match u.prompt_tokens_details {
+        .Some(d) => d.cached_tokens ?? 0u64,
+        .None => 0u64,
+    }
+    let cache_read: u64 = if cached > 0u64 { cached } else { u.prompt_cache_hit_tokens ?? 0u64 }
+    Usage { input_tokens: input, output_tokens: output, cache_read_tokens: cache_read, cache_write_tokens: 0u64, estimated: false }
+}
+
+fn oa_finish(reason: str, has_tools: bool) -> str {
+    if reason == "tool_calls" || reason == "function_call" { return "tool_calls" }
+    if reason == "length" { return "max_tokens" }
+    if reason == "content_filter" { return "refusal" }
+    if has_tools && (reason.is_empty() || reason == "stop") { return "tool_calls" }
+    "end_turn"
+}
+
+fn oa_completion_from_response(resp: OaResponse, input_est: u64, output_chars_est: u64) -> Result<Completion, Failure> {
+    if resp.error is .Some(e) {
+        let msg: str = e.message ?? "model provider error"
+        return .Err(Failure.of(msg))
+    }
+    if resp.choices.len() == 0u64 {
+        return .Err(Failure.of("model provider returned no choices"))
+    }
+    let choice: OaChoice = resp.choices[0u64].clone()
+    let .Some(msg) = choice.message else { return .Err(Failure.of("model provider returned an empty message")) }
+    let text: str = msg.content ?? ""
+    let reasoning: str = msg.reasoning_content ?? (msg.reasoning ?? "")
+    let calls: Vec<ToolCall> = []
+    if msg.tool_calls is .Some(list) {
+        let n: u64 = 0u64
+        for tc in list {
+            let .Some(f) = tc.function else { continue }
+            let id: str = match tc.id.clone() { .Some(v) => if v.is_empty() { "call_$n".clone() } else { v.clone() }, .None => "call_$n".clone() }
+            let name: str = f.name.clone() ?? ""
+            if name.is_empty() { continue }
+            let args: str = match f.arguments.clone() { .Some(v) => if v.trim().is_empty() { "{}".clone() } else { v.clone() }, .None => "{}".clone() }
+            calls.push(ToolCall { id, name, arguments: args })
+            n += 1u64
+        }
+    }
+    let finish: str = choice.finish_reason ?? ""
+    let completion: Completion = Completion {
+        text: text.clone(),
+        reasoning,
+        tool_calls: calls.clone(),
+        stop_reason: oa_finish(finish, calls.len() > 0u64),
+        usage: match resp.usage {
+            .Some(u) => oa_usage(u, input_est, output_chars_est),
+            .None => Usage { input_tokens: input_est, output_tokens: output_chars_est, cache_read_tokens: 0u64, cache_write_tokens: 0u64, estimated: true },
+        },
+    }
+    .Ok(completion)
+}
+
+fn oa_accum_tool(mut acc: Vec<OaAccumTool>, delta: OaToolDelta) {
+    let idx: u64 = delta.index ?? acc.len()
+    while acc.len() <= idx {
+        acc.push(OaAccumTool { id: "", name: "", arguments: "" })
+    }
+    let cur: OaAccumTool = acc[idx].clone()
+    let id: str = if cur.id.is_empty() { delta.id.clone() ?? "" } else { cur.id.clone() }
+    let name: str = if delta.function is .Some(f) {
+        let piece: str = f.name ?? ""
+        if piece.is_empty() { cur.name.clone() } else { "${cur.name}$piece" }
+    } else { cur.name.clone() }
+    let arguments: str = if delta.function is .Some(f) {
+        let piece: str = f.arguments ?? ""
+        if piece.is_empty() { cur.arguments.clone() } else { "${cur.arguments}$piece" }
+    } else { cur.arguments.clone() }
+    acc[idx] = OaAccumTool { id, name, arguments }
+}
+
+fn oa_complete(ui: Ui, cfg: Config, rm: ResolvedModel, key: str, bearer: bool, messages: Vec<Message>, tools: Vec<ToolSpec>, cancel: std.tasks.CancelToken, input_est: u64)
+    -> Result<Completion, Failure>
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let req_body: OaRequest = oa_request(cfg, rm.clone(), messages, tools, true)
+    let body: str = std.json.encode<OaRequest>(req_body)
+    let stream: http.HttpStream = post_json_stream(rm, key, bearer, body, cancel, true)?
+    defer http.HttpStream.close(move stream)
+    let status: u16 = http.HttpStream.status(stream)
+    if status < 200u16 || status >= 300u16 {
+        let err_body: str = try { http.HttpStream.read_all_text_with_cancel(mut stream, cancel)? } catch { _ => "" }
+        return .Err(status_failure(status, err_body))
+    }
+    let ctype: str = std.text.lower(http.HttpStream.header(stream, "Content-Type") ?? "")
+    if ctype.contains("text/event-stream") {
+        return oa_read_sse(ui, mut stream, cancel, input_est)
+    }
+    // Provider ignored stream=true and returned a complete JSON response.
+    let raw: str = try { http.HttpStream.read_all_text_with_cancel(mut stream, cancel)? } catch {
+        e => return .Err(map_http_error(e)),
+    }
+    let parsed: Result<OaResponse, std.json.Bad> = try { .Ok(std.json.decode<OaResponse>(raw.clone())?) } catch { e => .Err(e) }
+    match parsed {
+        .Err(_) => .Err(Failure.of("model provider returned invalid JSON: ${clip(raw.trim().clone(), 300u64)}")),
+        .Ok(resp) => {
+            let out_chars: u64 = clip(raw.clone(), 1_000_000u64).len / 4u64 + 1u64
+            let completion: Completion = oa_completion_from_response(resp, input_est, out_chars)?
+            if !completion.text.is_empty() { ui.text(completion.text.clone()) }
+            if !completion.reasoning.is_empty() { ui.thought(completion.reasoning.clone()) }
+            .Ok(completion)
+        },
+    }
+}
+
+fn oa_read_sse(ui: Ui, mut stream: http.HttpStream, cancel: std.tasks.CancelToken, input_est: u64) -> Result<Completion, Failure>
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let parser: http.SseParser = http.SseParser.new()
+    let text: str = ""
+    let reasoning: str = ""
+    let finish: str = ""
+    let acc: Vec<OaAccumTool> = []
+    let usage: Option<OaUsage> = Option.None
+    loop {
+        let next: Result<Option<http.SseEvent>, http.ClientError> = try { .Ok(http.HttpStream.next_sse_with_cancel(mut stream, mut parser, cancel)?) } catch { e => .Err(e) }
+        let ev: Option<http.SseEvent> = match next {
+            .Ok(v) => v,
+            .Err(e) => return .Err(map_http_error(e)),
+        }
+        let .Some(event) = ev else { break }
+        let data: str = event.data.clone()
+        if data.trim().is_empty() { continue }
+        if data.trim() == "[DONE]" { break }
+        let parsed: Option<OaChunk> = try { .Some(std.json.decode<OaChunk>(data.clone())?) } catch { _ => .None }
+        let .Some(chunk) = parsed else { continue }
+        if chunk.error is .Some(e) {
+            let msg: str = e.message ?? "model provider error"
+            return .Err(Failure.of("model provider error: $msg"))
+        }
+        if chunk.usage is .Some(u) { usage = .Some(u) }
+        for choice in chunk.choices {
+            if choice.delta is .Some(delta) {
+                if delta.content is .Some(c) {
+                    if !c.is_empty() {
+                        text.push(c.clone())
+                        ui.text(c.clone())
+                    }
+                }
+                let reason: str = delta.reasoning_content ?? (delta.reasoning ?? "")
+                if !reason.is_empty() {
+                    reasoning.push(reason.clone())
+                    ui.thought(reason.clone())
+                }
+                for tc in delta.tool_calls {
+                    oa_accum_tool(mut acc, tc)
+                }
+            }
+            if choice.finish_reason is .Some(fr) { finish = fr.clone() }
+        }
+    }
+    let calls: Vec<ToolCall> = []
+    for i in 0..acc.len() {
+        let a: OaAccumTool = acc[i].clone()
+        if a.name.is_empty() { continue }
+        let id: str = if a.id.is_empty() { "call_$i".clone() } else { a.id.clone() }
+        let args: str = if a.arguments.trim().is_empty() { "{}".clone() } else { a.arguments.clone() }
+        calls.push(ToolCall { id, name: a.name.clone(), arguments: args })
+    }
+    let out_est: u64 = 1u64 + estimate_tokens(text.clone()) + estimate_tokens(reasoning.clone())
+    let usage_out: Usage = match usage {
+        .Some(u) => oa_usage(u, input_est, out_est),
+        .None => Usage { input_tokens: input_est, output_tokens: out_est, cache_read_tokens: 0u64, cache_write_tokens: 0u64, estimated: true },
+    }
+    .Ok(Completion { text, reasoning, tool_calls: calls.clone(), stop_reason: oa_finish(finish, calls.len() > 0u64), usage: usage_out })
+}
+
+// ---------- Anthropic Messages API ----------
+
+@derive(std.Json)
+struct CacheControl {
+    @std.Json(rename: "type") kind: str,
+}
+
+@derive(std.Json)
+struct AnthBlock {
+    @std.Json(rename: "type") kind: str,
+    @std.Json(omit_empty: true) text: str = "",
+    @std.Json(omit_empty: true) id: str = "",
+    @std.Json(omit_empty: true) name: str = "",
+    @std.Json(raw: true, omit_empty: true) input: str = "",
+    @std.Json(omit_empty: true, rename: "tool_use_id") tool_use_id: str = "",
+    @std.Json(omit_empty: true) content: str = "",
+    @std.Json(omit_empty: true, rename: "cache_control") cache_control: Option<CacheControl> = Option.None,
+}
+
+@derive(std.Json)
+struct AnthMessageOut {
+    role: str,
+    content: Vec<AnthBlock>,
+}
+
+@derive(std.Json)
+struct AnthToolOut {
+    name: str,
+    description: str,
+    @std.Json(raw: true, rename: "input_schema") input_schema: str,
+    @std.Json(omit_empty: true, rename: "cache_control") cache_control: Option<CacheControl> = Option.None,
+}
+
+@derive(std.Json)
+struct AnthRequest {
+    model: str,
+    @std.Json(rename: "max_tokens") max_tokens: u64,
+    @std.Json(omit_empty: true) temperature: Option<f64> = Option.None,
+    system: Vec<AnthBlock>,
+    messages: Vec<AnthMessageOut>,
+    @std.Json(omit_empty: true) tools: Vec<AnthToolOut> = [],
+    stream: bool,
+}
+
+fn json_object_or_empty(raw: str) -> str {
+    if raw.trim().is_empty() { return "{}" }
+    let valid: bool = try {
+        let v: std.json.Value = std.json.decode<std.json.Value>(raw.clone())?
+        v.is_object()
+    } catch { _ => false }
+    if valid { raw.clone() } else { "{}" }
+}
+
+fn anth_messages(messages: Vec<Message>) -> Vec<AnthMessageOut> {
+    let out: Vec<AnthMessageOut> = []
+    for m in messages {
+        if m.role == ROLE_SYSTEM { continue }
+        if m.role == ROLE_USER {
+            let blocks: Vec<AnthBlock> = [AnthBlock { kind: "text".clone(), text: m.content.clone() }]
+            anth_push(mut out, "user", blocks)
+        } else if m.role == ROLE_ASSISTANT {
+            let blocks: Vec<AnthBlock> = []
+            if !m.content.is_empty() {
+                blocks.push(AnthBlock { kind: "text".clone(), text: m.content.clone() })
+            }
+            for tc in m.tool_calls {
+                blocks.push(AnthBlock {
+                    kind: "tool_use".clone(),
+                    id: tc.id.clone(),
+                    name: tc.name.clone(),
+                    input: json_object_or_empty(tc.arguments.clone())
+                })
+            }
+            if blocks.len() > 0u64 { anth_push(mut out, "assistant", blocks) }
+        } else if m.role == ROLE_TOOL {
+            let body: str = if m.content.is_empty() { "(no output)".clone() } else { m.content.clone() }
+            let blocks: Vec<AnthBlock> = [AnthBlock {
+                kind: "tool_result".clone(),
+                tool_use_id: m.tool_call_id.clone(),
+                content: body
+            }]
+            anth_push(mut out, "user", blocks)
+        }
+    }
+    out
+}
+
+fn anth_push(mut out: Vec<AnthMessageOut>, role: str, blocks: Vec<AnthBlock>) {
+    if out.len() > 0u64 {
+        let last: AnthMessageOut = out[out.len() - 1u64].clone()
+        if last.role == role {
+            for b in blocks { last.content.push(b.clone()) }
+            out[out.len() - 1u64] = last
+            return
+        }
+    }
+    out.push(AnthMessageOut { role: role.clone(), content: blocks.clone() })
+}
+
+fn anth_request(cfg: Config, rm: ResolvedModel, messages: Vec<Message>, tools: Vec<ToolSpec>) -> AnthRequest {
+    let native: bool = rm.base_url.contains("anthropic.com")
+    let system_text: str = ""
+    for m in messages {
+        if m.role == ROLE_SYSTEM {
+            if !system_text.is_empty() { system_text.push("\n") }
+            system_text.push(m.content.clone())
+        }
+    }
+    let system: Vec<AnthBlock> = [AnthBlock {
+        kind: "text".clone(),
+        text: system_text.clone(),
+        cache_control: if native { Option.Some(CacheControl { kind: "ephemeral".clone() }) } else { Option.None }
+    }]
+    let outs: Vec<AnthToolOut> = []
+    for i in 0..tools.len() {
+        let t: ToolSpec = tools[i].clone()
+        let cache: Option<CacheControl> = if native && i + 1u64 == tools.len() { Option.Some(CacheControl { kind: "ephemeral".clone() }) } else { Option.None }
+        outs.push(AnthToolOut { name: t.name.clone(), description: t.description.clone(), input_schema: t.parameters.clone(), cache_control: cache })
+    }
+    AnthRequest {
+        model: rm.model.clone(),
+        max_tokens: cfg.max_tokens,
+        temperature: if cfg.temperature < 0.0 { Option.None } else { Option.Some(cfg.temperature) },
+        system,
+        messages: anth_messages(messages),
+        tools: outs,
+        stream: true,
+    }
+}
+
+@derive(std.Json)
+struct AnthUsage {
+    input_tokens: Option<u64> = Option.None,
+    output_tokens: Option<u64> = Option.None,
+    cache_read_input_tokens: Option<u64> = Option.None,
+    cache_creation_input_tokens: Option<u64> = Option.None,
+}
+
+@derive(std.Json)
+struct AnthRespBlock {
+    @std.Json(rename: "type") kind: str = "",
+    text: Option<str> = Option.None,
+    thinking: Option<str> = Option.None,
+    id: Option<str> = Option.None,
+    name: Option<str> = Option.None,
+    input: Option<std.json.Value> = Option.None,
+}
+
+@derive(std.Json)
+struct AnthResponse {
+    content: Vec<AnthRespBlock> = [],
+    stop_reason: Option<str> = Option.None,
+    usage: Option<AnthUsage> = Option.None,
+    error: Option<ProviderErrorInfo> = Option.None,
+}
+
+fn anth_finish(reason: str, has_tools: bool) -> str {
+    if reason == "tool_use" { return "tool_calls" }
+    if reason == "max_tokens" { return "max_tokens" }
+    if reason == "refusal" { return "refusal" }
+    if has_tools { return "tool_calls" }
+    "end_turn"
+}
+
+fn anth_usage(u: AnthUsage, input_est: u64, output_est: u64) -> Usage {
+    Usage {
+        input_tokens: u.input_tokens ?? input_est,
+        output_tokens: u.output_tokens ?? output_est,
+        cache_read_tokens: u.cache_read_input_tokens ?? 0u64,
+        cache_write_tokens: u.cache_creation_input_tokens ?? 0u64,
+        estimated: false,
+    }
+}
+
+fn anth_completion_from_response(resp: AnthResponse, input_est: u64, output_est: u64) -> Result<Completion, Failure> {
+    if resp.error is .Some(e) {
+        let msg: str = e.message ?? "model provider error"
+        return .Err(Failure.of(msg))
+    }
+    let text: str = ""
+    let reasoning: str = ""
+    let calls: Vec<ToolCall> = []
+    for b in resp.content {
+        if b.kind == "text" {
+            if b.text is .Some(t) { text.push(t.clone()) }
+        } else if b.kind == "thinking" {
+            if b.thinking is .Some(t) { reasoning.push(t.clone()) }
+        } else if b.kind == "tool_use" {
+            let name: str = b.name.clone() ?? ""
+            if name.is_empty() { continue }
+            let id: str = match b.id.clone() { .Some(v) => if v.is_empty() { "call_${calls.len()}".clone() } else { v.clone() }, .None => "call_${calls.len()}".clone() }
+            let args: str = match b.input.clone() {
+                .Some(v) => if v.is_null() { "{}".clone() } else { v.encode() },
+                .None => "{}".clone(),
+            }
+            calls.push(ToolCall { id, name, arguments: args })
+        }
+    }
+    let usage: Usage = match resp.usage {
+        .Some(u) => anth_usage(u, input_est, output_est),
+        .None => Usage { input_tokens: input_est, output_tokens: output_est, cache_read_tokens: 0u64, cache_write_tokens: 0u64, estimated: true },
+    }
+    let reason: str = resp.stop_reason ?? ""
+    .Ok(Completion { text, reasoning, tool_calls: calls.clone(), stop_reason: anth_finish(reason, calls.len() > 0u64), usage })
+}
+
+@derive(std.Json)
+struct AnthDelta {
+    @std.Json(rename: "type") kind: str = "",
+    text: Option<str> = Option.None,
+    thinking: Option<str> = Option.None,
+    partial_json: Option<str> = Option.None,
+    stop_reason: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct AnthStreamEvent {
+    @std.Json(rename: "type") kind: str = "",
+    index: Option<u64> = Option.None,
+    message: Option<AnthResponse> = Option.None,
+    content_block: Option<AnthRespBlock> = Option.None,
+    delta: Option<AnthDelta> = Option.None,
+    usage: Option<AnthUsage> = Option.None,
+}
+
+struct AnthAccumTool {
+    index: u64,
+    id: str,
+    name: str,
+    arguments: str,
+}
+
+fn anth_accum_start(mut acc: Vec<AnthAccumTool>, index: u64, block: AnthRespBlock) {
+    if block.kind != "tool_use" { return }
+    let name: str = block.name.clone() ?? ""
+    if name.is_empty() { return }
+    acc.push(AnthAccumTool {
+        index,
+        id: block.id.clone() ?? "call_$index",
+        name: name.clone(),
+        arguments: "",
+    })
+}
+
+fn anth_accum_args(mut acc: Vec<AnthAccumTool>, index: u64, piece: str) {
+    for i in 0..acc.len() {
+        if acc[i].index == index {
+            let cur: AnthAccumTool = acc[i].clone()
+            acc[i] = AnthAccumTool { index: cur.index, id: cur.id.clone(), name: cur.name.clone(), arguments: "${cur.arguments}$piece" }
+            return
+        }
+    }
+}
+
+fn anth_complete(ui: Ui, cfg: Config, rm: ResolvedModel, key: str, bearer: bool, messages: Vec<Message>, tools: Vec<ToolSpec>, cancel: std.tasks.CancelToken, input_est: u64)
+    -> Result<Completion, Failure>
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let req_body: AnthRequest = anth_request(cfg, rm.clone(), messages, tools)
+    let body: str = std.json.encode<AnthRequest>(req_body)
+    let stream: http.HttpStream = post_json_stream(rm, key, bearer, body, cancel, true)?
+    defer http.HttpStream.close(move stream)
+    let status: u16 = http.HttpStream.status(stream)
+    if status < 200u16 || status >= 300u16 {
+        let err_body: str = try { http.HttpStream.read_all_text_with_cancel(mut stream, cancel)? } catch { _ => "" }
+        return .Err(status_failure(status, err_body))
+    }
+    let ctype: str = std.text.lower(http.HttpStream.header(stream, "Content-Type") ?? "")
+    if ctype.contains("text/event-stream") {
+        return anth_read_sse(ui, mut stream, cancel, input_est)
+    }
+    let raw: str = try { http.HttpStream.read_all_text_with_cancel(mut stream, cancel)? } catch {
+        e => return .Err(map_http_error(e)),
+    }
+    let parsed: Result<AnthResponse, std.json.Bad> = try { .Ok(std.json.decode<AnthResponse>(raw.clone())?) } catch { e => .Err(e) }
+    match parsed {
+        .Err(_) => .Err(Failure.of("model provider returned invalid JSON: ${clip(raw.trim().clone(), 300u64)}")),
+        .Ok(resp) => {
+            let est: u64 = estimate_tokens(raw.clone())
+            let completion: Completion = anth_completion_from_response(resp, input_est, est)?
+            if !completion.text.is_empty() { ui.text(completion.text.clone()) }
+            if !completion.reasoning.is_empty() { ui.thought(completion.reasoning.clone()) }
+            .Ok(completion)
+        },
+    }
+}
+
+fn anth_read_sse(ui: Ui, mut stream: http.HttpStream, cancel: std.tasks.CancelToken, input_est: u64) -> Result<Completion, Failure>
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    let parser: http.SseParser = http.SseParser.new()
+    let text: str = ""
+    let reasoning: str = ""
+    let finish: str = ""
+    let acc: Vec<AnthAccumTool> = []
+    let usage: Option<AnthUsage> = Option.None
+    loop {
+        let next: Result<Option<http.SseEvent>, http.ClientError> = try { .Ok(http.HttpStream.next_sse_with_cancel(mut stream, mut parser, cancel)?) } catch { e => .Err(e) }
+        let ev: Option<http.SseEvent> = match next {
+            .Ok(v) => v,
+            .Err(e) => return .Err(map_http_error(e)),
+        }
+        let .Some(event) = ev else { break }
+        let data: str = event.data.clone()
+        if data.trim().is_empty() { continue }
+        let parsed: Option<AnthStreamEvent> = try { .Some(std.json.decode<AnthStreamEvent>(data.clone())?) } catch { _ => .None }
+        let .Some(chunk) = parsed else { continue }
+        if chunk.kind == "error" {
+            let msg: str = api_error_text(data.clone())
+            return .Err(Failure.of("model provider error: $msg"))
+        }
+        if chunk.kind == "message_start" {
+            if chunk.message is .Some(m) {
+                if m.usage is .Some(u) { usage = .Some(u) }
+            }
+        } else if chunk.kind == "content_block_start" {
+            let idx: u64 = chunk.index ?? 0u64
+            if chunk.content_block is .Some(b) {
+                if b.kind == "tool_use" {
+                    anth_accum_start(mut acc, idx, b.clone())
+                } else if b.kind == "text" {
+                    if b.text is .Some(t) {
+                        if !t.is_empty() { text.push(t.clone()); ui.text(t.clone()) }
+                    }
+                }
+            }
+        } else if chunk.kind == "content_block_delta" {
+            let idx: u64 = chunk.index ?? 0u64
+            if chunk.delta is .Some(d) {
+                if d.kind == "text_delta" {
+                    if d.text is .Some(t) { if !t.is_empty() { text.push(t.clone()); ui.text(t.clone()) } }
+                } else if d.kind == "thinking_delta" {
+                    if d.thinking is .Some(t) { if !t.is_empty() { reasoning.push(t.clone()); ui.thought(t.clone()) } }
+                } else if d.kind == "input_json_delta" {
+                    if d.partial_json is .Some(p) { anth_accum_args(mut acc, idx, p.clone()) }
+                }
+            }
+        } else if chunk.kind == "message_delta" {
+            if chunk.delta is .Some(d) {
+                if d.stop_reason is .Some(sr) { finish = sr.clone() }
+            }
+            if chunk.usage is .Some(u) {
+                let prev: AnthUsage = usage ?? AnthUsage {}
+                usage = .Some(AnthUsage {
+                    input_tokens: prev.input_tokens.clone(),
+                    output_tokens: match u.output_tokens { .Some(v) => .Some(v), .None => prev.output_tokens.clone() },
+                    cache_read_input_tokens: prev.cache_read_input_tokens.clone(),
+                    cache_creation_input_tokens: prev.cache_creation_input_tokens.clone(),
+                })
+            }
+        }
+    }
+    let calls: Vec<ToolCall> = []
+    for a in acc {
+        calls.push(ToolCall {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            arguments: if a.arguments.trim().is_empty() { "{}".clone() } else { a.arguments.clone() },
+        })
+    }
+    let out_est: u64 = 1u64 + estimate_tokens(text.clone()) + estimate_tokens(reasoning.clone())
+    let usage_out: Usage = match usage {
+        .Some(u) => anth_usage(u, input_est, out_est),
+        .None => Usage { input_tokens: input_est, output_tokens: out_est, cache_read_tokens: 0u64, cache_write_tokens: 0u64, estimated: true },
+    }
+    .Ok(Completion { text, reasoning, tool_calls: calls.clone(), stop_reason: anth_finish(finish, calls.len() > 0u64), usage: usage_out })
+}
+
+// ---------- Public entry points ----------
+
+/// Calls the resolved model once, streaming assistant text/thoughts to `ui`.
+pub fn complete(ui: Ui, cfg: Config, rm: ResolvedModel, key: str, bearer: bool, history: Vec<Message>, tools: Vec<ToolSpec>, cancel: std.tasks.CancelToken, input_est: u64)
+    -> Result<Completion, Failure>
+    needs { std.sys.Stdio, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    if rm.kind == "anthropic" {
+        anth_complete(ui, cfg, rm, key.clone(), bearer, history, tools, cancel, input_est)
+    } else {
+        oa_complete(ui, cfg, rm, key.clone(), bearer, history, tools, cancel, input_est)
+    }
+}

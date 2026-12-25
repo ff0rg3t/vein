@@ -1,0 +1,10 @@
+.blood/
+/build/
+/dist/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+/vein
+.DS_Store

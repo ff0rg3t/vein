@@ -1,0 +1,119 @@
+/// Small shared helpers: byte-safe clipping, integer formatting and token estimates.
+namespace vein
+
+/// Conservative token estimate used for context budgeting (about 4 bytes per token).
+pub fn estimate_tokens(text: str) -> u64 {
+    (text.len + 3u64) / 4u64
+}
+
+/// Clips `text` to at most `max_bytes` and drops a trailing replacement character if the cut
+/// landed in an incomplete UTF-8 scalar.
+pub fn clip(text: str, max_bytes: u64) -> str {
+    if text.len <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let b: u64 = text.floor_char_boundary(max_bytes)
+    text[0..b].clone()
+}
+
+/// Keeps the last `max_bytes` of `text`, starting at a UTF-8 scalar boundary.
+pub fn tail_clip(text: str, max_bytes: u64) -> str {
+    if text.len <= max_bytes {
+        return text.clone()
+    }
+    if max_bytes == 0u64 {
+        return ""
+    }
+    let start: u64 = text.len - max_bytes
+    let b: u64 = start
+    while b < text.len && !text.is_char_boundary(b) {
+        b += 1u64
+    }
+    text[b..].clone()
+}
+
+/// Parses an unsigned decimal argument, returning `None` for malformed input.
+pub fn parse_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+
+/// Appends `n` as lowercase hexadecimal.
+pub fn push_hex_u64(mut out: str, n: u64) {
+    let digits: str = "0123456789abcdef"
+    loop (shift: u64 = 60u64, started: bool = false) {
+        let nib: u64 = (n >> shift) & 15u64
+        let show: bool = nib != 0u64 || started || shift == 0u64
+        if show {
+            out.push(digits[nib..(nib + 1u64)].clone())
+        }
+        if shift == 0u64 { break }
+        continue(shift - 4u64, show)
+    }
+}
+
+pub fn hex_u64(n: u64) -> str {
+    let out: str = ""
+    push_hex_u64(mut out, n)
+    out
+}
+
+/// Best-effort current directory from the shell environment (`PWD`), falling back to ".".
+pub fn env_cwd() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("PWD") {
+        .Some(p) => if p.starts_with("/") { p } else { ".".clone() },
+        .None => ".".clone(),
+    }
+}
+
+/// Real process working directory, falling back to the shell's PWD when unavailable.
+pub fn real_cwd() -> str needs { std.sys.Env, std.sys.FsSys } {
+    try { std.sys.cwd()? } catch { std.sys.IoError { .. } => env_cwd() }
+}
+
+/// Joins path segments with `/`, collapsing duplicate separators at the join point.
+pub fn join_path(base: str, child: str) -> str {
+    if child.starts_with("/") {
+        return std.path.normalize(child)
+    }
+    if base.is_empty() {
+        return std.path.normalize(child)
+    }
+    let joined: str = if base.ends_with("/") {
+        "$base$child"
+    } else {
+        "$base/$child"
+    }
+    std.path.normalize(joined)
+}
+
+/// Resolves a path against `cwd`: absolute paths are normalised, relative paths joined.
+pub fn resolve_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        std.path.normalize(path.clone())
+    } else {
+        join_path(cwd, path.clone())
+    }
+}
+
+/// Formats a non-negative count of bytes as a short human-readable size.
+pub fn human_bytes(n: u64) -> str {
+    if n < 1024u64 {
+        "$n B"
+    } else if n < 1024u64 * 1024u64 {
+        let whole: u64 = n / 1024u64
+        let tenth: u64 = (n % 1024u64) * 10u64 / 1024u64
+        "$whole.${tenth} KB"
+    } else {
+        let whole: u64 = n / (1024u64 * 1024u64)
+        let tenth: u64 = (n % (1024u64 * 1024u64)) * 10u64 / (1024u64 * 1024u64)
+        "$whole.${tenth} MB"
+    }
+}

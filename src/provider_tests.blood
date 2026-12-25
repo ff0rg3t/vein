@@ -1,0 +1,140 @@
+namespace vein
+
+fn test_resolved(kind: str, base: str) -> ResolvedModel {
+    ResolvedModel {
+        provider_id: if kind == "anthropic" { "anthropic" } else { "openai" },
+        model: "test-model".clone(),
+        kind: kind.clone(),
+        base_url: base.clone(),
+        api_key_env: "".clone(),
+        headers: [],
+        timeout_ms: 600_000u64,
+        id: "test",
+    }
+}
+
+fn sample_tools() -> Vec<ToolSpec> {
+    [ToolSpec { name: "read", description: "Read a file", parameters: r#"{"type":"object"}"# }]
+}
+
+test "endpoints are derived from base urls" {
+    assert endpoint_url(test_resolved("openai", "https://api.openai.com/v1")) == "https://api.openai.com/v1/chat/completions"
+    assert endpoint_url(test_resolved("openai", "http://127.0.0.1:11434/v1/")) == "http://127.0.0.1:11434/v1/chat/completions"
+    assert endpoint_url(test_resolved("anthropic", "https://api.anthropic.com")) == "https://api.anthropic.com/v1/messages"
+    assert endpoint_url(test_resolved("anthropic", "https://proxy.test/v1")) == "https://proxy.test/v1/messages"
+}
+
+test "openai request carries messages tools and stream flag" {
+    let cfg: Config = default_config()
+    let rm: ResolvedModel = test_resolved("openai", "https://api.openai.com/v1")
+    let history: Vec<Message> = [
+        Message.system("be brief"),
+        Message.user("read a.txt"),
+        Message.assistant("", [ToolCall { id: "call_1", name: "read", arguments: r#"{"file_path":"a.txt"}"# }]),
+        Message.tool("call_1", "read", "hello"),
+    ]
+    let req: OaRequest = oa_request(cfg, rm, history, sample_tools(), true)
+    let json: str = std.json.encode<OaRequest>(req)
+    assert json.contains(r#""model":"test-model""#)
+    assert json.contains(r#""role":"system","content":"be brief""#)
+    assert json.contains(r#""tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"file_path\":\"a.txt\"}"}}]"#)
+    assert json.contains(r#""role":"tool","content":"hello","tool_call_id":"call_1""#)
+    assert json.contains(r#""tool_choice":"auto""#)
+    assert json.contains(r#""stream":true"#)
+    assert json.contains(r#""max_tokens":8192"#)
+    assert json.contains(r#""parameters":{"type":"object"}"#)
+}
+
+test "openai request omits disabled temperature and empty tools" {
+    let cfg: Config = default_config()
+    cfg.temperature = -1.0
+    let rm: ResolvedModel = test_resolved("openai", "https://api.openai.com/v1")
+    let json: str = std.json.encode<OaRequest>(oa_request(cfg, rm, [Message.user("hi")], [], true))
+    assert !json.contains("temperature")
+    assert !json.contains("tools")
+    assert !json.contains("tool_choice")
+    assert !json.contains("\"content\":\"\"" )
+}
+
+test "openai response parsing handles text tools and usage" {
+    let body: str = r#"{"choices":[{"message":{"content":"Let me check.","reasoning_content":"thinking","tool_calls":[{"id":"call_9","type":"function","function":{"name":"read","arguments":"{\"file_path\":\"x\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":100}}}"#
+    let resp: OaResponse = std.json.decode<OaResponse>(body) catch { _ => { assert(false); return } }
+    let c: Completion = oa_completion_from_response(resp, 999u64, 999u64) catch { _ => { assert(false); return } }
+    assert c.text == "Let me check."
+    assert c.reasoning == "thinking"
+    assert c.tool_calls.len() == 1u64
+    assert c.tool_calls[0u64].name == "read"
+    assert c.tool_calls[0u64].arguments == r#"{"file_path":"x"}"#
+    assert c.stop_reason == "tool_calls"
+    assert c.usage.input_tokens == 120u64
+    assert c.usage.output_tokens == 30u64
+    assert c.usage.cache_read_tokens == 100u64
+    assert !c.usage.estimated
+}
+
+test "anthropic request uses cache breakpoints and tool blocks" {
+    let cfg: Config = default_config()
+    let rm: ResolvedModel = test_resolved("anthropic", "https://api.anthropic.com")
+    let history: Vec<Message> = [
+        Message.system("be brief"),
+        Message.user("read a.txt and b.txt"),
+        Message.assistant("", [
+            ToolCall { id: "toolu_1", name: "read", arguments: r#"{"file_path":"a.txt"}"# },
+            ToolCall { id: "toolu_2", name: "read", arguments: r#"{"file_path":"b.txt"}"# },
+        ]),
+        Message.tool("toolu_1", "read", "A"),
+        Message.tool("toolu_2", "read", "B"),
+    ]
+    let req: AnthRequest = anth_request(cfg, rm, history, sample_tools())
+    let json: str = std.json.encode<AnthRequest>(req)
+    assert json.contains(r#""cache_control":{"type":"ephemeral"}"#)
+    assert json.contains(r#""type":"tool_use","id":"toolu_1","name":"read","input":{"file_path":"a.txt"}"#)
+    // Two consecutive tool results merge into a single user turn.
+    assert json.contains(r#""role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"A"},{"type":"tool_result","tool_use_id":"toolu_2","content":"B"}]"#)
+    assert json.contains(r#""input_schema":{"type":"object"}"#)
+    // Messages contain no system role; the system prompt lives in the cached system array.
+    assert !json.contains(r#""messages":[{"role":"system""#)
+    let msgs_start: u64 = try { json.find(r#""messages":"#)? } catch { std.NotFound { .. } => 0u64 }
+    let sys_start: u64 = try { json.find(r#""system":"#)? } catch { std.NotFound { .. } => 0u64 }
+    assert msgs_start > 0u64 && sys_start > 0u64
+}
+
+test "anthropic request omits cache breakpoints for non-native endpoints" {
+    let cfg: Config = default_config()
+    let rm: ResolvedModel = test_resolved("anthropic", "https://proxy.test")
+    let json: str = std.json.encode<AnthRequest>(anth_request(cfg, rm, [Message.system("s"), Message.user("hi")], sample_tools()))
+    assert !json.contains("cache_control")
+}
+
+test "anthropic response parsing handles text and tool input" {
+    let body: str = r#"{"content":[{"type":"text","text":"Checking."},{"type":"tool_use","id":"toolu_7","name":"read","input":{"file_path":"a.txt"}}],"stop_reason":"tool_use","usage":{"input_tokens":200,"output_tokens":25,"cache_read_input_tokens":150,"cache_creation_input_tokens":10}}"#
+    let resp: AnthResponse = std.json.decode<AnthResponse>(body) catch { _ => { assert(false); return } }
+    let c: Completion = anth_completion_from_response(resp, 999u64, 999u64) catch { _ => { assert(false); return } }
+    assert c.text == "Checking."
+    assert c.stop_reason == "tool_calls"
+    assert c.tool_calls.len() == 1u64
+    assert c.tool_calls[0u64].id == "toolu_7"
+    assert c.tool_calls[0u64].arguments == r#"{"file_path":"a.txt"}"#
+    assert c.usage.input_tokens == 200u64
+    assert c.usage.cache_read_tokens == 150u64
+    assert c.usage.cache_write_tokens == 10u64
+}
+
+test "status failures classify retry and usage limits" {
+    let f: Failure = status_failure(429u16, r#"{"error":{"message":"rate limit"}}"#)
+    assert f.retryable && f.usage_limit
+    assert f.message == "model provider error (429): rate limit"
+    let f2: Failure = status_failure(400u16, "bad request")
+    assert !f2.retryable && !f2.usage_limit
+    assert f2.message == "model provider error (400): bad request"
+    let f3: Failure = status_failure(503u16, "")
+    assert f3.retryable && !f3.usage_limit
+    assert f3.message == "model provider returned HTTP 503"
+}
+
+test "api error text extracts nested messages and clips opaque bodies" {
+    assert api_error_text(r#"{"error":{"message":"invalid api key"}}"#) == "invalid api key"
+    assert api_error_text(r#"{"message":"overloaded"}"#) == "overloaded"
+    let big: str = "x".repeat(1000u64)
+    assert api_error_text(big).len == 400u64
+}

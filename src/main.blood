@@ -1,0 +1,294 @@
+/// Command-line entry point: `vein run`, `vein acp`, `vein models`, `vein sessions`, `vein init`
+/// and the interactive terminal UI.
+namespace vein
+
+fn print_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(text.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn print_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text.clone())
+}
+
+fn read_all_stdin() -> str needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n: u64 = try { std.sys.Stdio.read_in_max(mut buf, 65_536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+pub fn help_text() -> str {
+    "vein $VERSION — fast, token-efficient coding agent harness\n\nUsage:\n  vein                         open the terminal UI\n  vein run [options] [prompt]  run one turn and print the answer\n  vein acp                     run as an ACP v1 agent (T3 Code local command)\n  vein models                  list configured models and provider status\n  vein sessions                list saved sessions\n  vein init <provider/model>   write .vein/config.json in the current directory\n\nRun options:\n  -m, --model <id>    provider/model override\n      --cwd <dir>     workspace root\n      --mode <mode>   build (default) or plan (read-only)\n  -y, --yolo          approve file edits and shell commands automatically\n      --no-stats      hide the token summary\n  -h, --help          show this help\n\nEnvironment: VEIN_MODEL, VEIN_MAX_TOKENS, VEIN_APPROVAL, VEIN_CONFIG and provider API keys.\n"
+}
+
+fn cmd_models() -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio } {
+    let cwd: str = real_cwd()
+    let cfg: Config = load_config(cwd)
+    let models: Vec<ModelEntry> = catalog_models(cfg.clone())
+    if models.len() == 0u64 {
+        print_err("No models configured. Set \"model\": \"provider/model\" in ~/.config/vein/config.json or run `vein models` after exporting an API key.")
+        return 1u8
+    }
+    for m in models {
+        let marker: str = if m.id == cfg.model { "*" } else { " " }
+        let status: str = match resolve_model(cfg.clone(), m.id.clone()) {
+            .Ok(rm) => {
+                let ready: bool = has_credentials(rm.clone())
+                let cred: str = if ready { "ready".clone() } else { "missing key".clone() }
+                "${rm.provider_id} · $cred · ${rm.base_url}"
+            },
+            .Err(f) => "unavailable: ${f.message}",
+        }
+        print_out("$marker ${m.id}  ($status)\n")
+    }
+    0u8
+}
+
+fn cmd_sessions() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sessions: Vec<StoredSession> = list_sessions()
+    if sessions.len() == 0u64 {
+        print_out("No saved sessions.\n")
+        return 0u8
+    }
+    for s in sessions {
+        let when: str = iso8601_utc(s.updated_at)
+        let title: str = if s.title.is_empty() { "(untitled)" } else { s.title.clone() }
+        print_out("${s.id}  $when  ${s.cwd}  $title\n")
+    }
+    0u8
+}
+
+fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1u64 {
+        print_err("Usage: vein init <provider/model>")
+        return 2u8
+    }
+    let model: str = args[0u64].clone()
+    let .Ok(rm) = resolve_model(default_config(), model.clone()) else {
+        print_err("Unknown provider in \"$model\". Use provider/model, for example openrouter/anthropic/claude-sonnet-4.5")
+        return 2u8
+    }
+    let cwd: str = real_cwd()
+    let dir: str = "$cwd/.vein"
+    let path: str = "$dir/config.json"
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        print_err("$path already exists")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let body: str = "{\n  \"model\": \"$model\",\n  \"models\": [\n    { \"id\": \"$model\", \"name\": \"${rm.model}\" }\n  ],\n  \"maxInputTokens\": 96000,\n  \"keepRecentToolResults\": 4,\n  \"maxToolOutputChars\": 12000\n}\n"
+    std.sys.Fs.write_atomic(path.clone(), body.clone()) ?? ()
+    print_out("Wrote $path\nSet the provider key in your environment, then run `vein`.\n")
+    0u8
+}
+
+fn run_once(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys } {
+    let base_cwd: str = real_cwd()
+    let model_arg: str = ""
+    let cwd_arg: str = ""
+    let mode_arg: str = ""
+    let yolo: bool = false
+    let no_stats: bool = false
+    let prompt_parts: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--help" || a == "-h" {
+            print_out(help_text())
+            return 0u8
+        } else if a == "--model" || a == "-m" {
+            if i + 1u64 >= args.len() { print_err("vein: $a needs a value"); return 2u8 }
+            model_arg = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--model=") {
+            model_arg = a[8u64..].clone()
+            i += 1u64
+        } else if a == "--cwd" {
+            if i + 1u64 >= args.len() { print_err("vein: $a needs a value"); return 2u8 }
+            cwd_arg = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--mode" {
+            if i + 1u64 >= args.len() { print_err("vein: $a needs a value"); return 2u8 }
+            mode_arg = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--yolo" || a == "-y" {
+            yolo = true
+            i += 1u64
+        } else if a == "--no-stats" {
+            no_stats = true
+            i += 1u64
+        } else if a.starts_with("-") && a != "-" {
+            print_err("vein: unknown option $a (see `vein run --help`)")
+            return 2u8
+        } else {
+            prompt_parts.push(a)
+            i += 1u64
+        }
+    }
+    let cwd: str = if cwd_arg.is_empty() { base_cwd } else { resolve_path(base_cwd, cwd_arg.clone()) }
+    let exists: bool = std.sys.Fs.exists(cwd.clone()) ?? false
+    if !exists {
+        print_err("vein: workspace does not exist: $cwd")
+        return 2u8
+    }
+    let cfg: Config = load_config(cwd.clone())
+    let mode: str = if mode_arg.is_empty() { cfg.mode.clone() } else { mode_arg.clone() }
+    if mode != "build" && mode != "plan" {
+        print_err("vein: --mode must be build or plan")
+        return 2u8
+    }
+    let prompt: str = if prompt_parts.len() > 0u64 {
+        std.text.join(prompt_parts, " ").trim().clone()
+    } else {
+        read_all_stdin().trim().clone()
+    }
+    if prompt.is_empty() {
+        print_err("vein: no prompt given (pass text or pipe it on stdin)")
+        return 2u8
+    }
+    let rm: ResolvedModel = match resolve_model(cfg.clone(), model_arg.clone()) {
+        .Ok(v) => v,
+        .Err(f) => { print_err("vein: ${f.message}"); return 1u8 },
+    }
+    let (key, bearer): (str, bool) = match resolve_credentials(rm.clone()) {
+        .Ok(v) => v,
+        .Err(f) => { print_err("vein: ${f.message}"); return 1u8 },
+    }
+    let approval: str = if yolo { "auto".clone() } else { cfg.approval.clone() }
+    let ui: Ui = new_cli_ui(cwd.clone(), approval, false)
+    let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+    let tok: std.tasks.CancelToken = src.token()
+    let history: Vec<Message> = []
+    let outcome: TurnOutcome = run_turn(ui, cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, prompt, tok)
+    ui.finish_turn()
+    if cfg.show_stats && !no_stats {
+        ui.stats(format_turn_stats(outcome.clone(), cfg.context_window))
+    }
+    let code: u8 = if outcome.stop_reason == "error" {
+        let msg: str = outcome.error ?? "turn failed"
+        ui.notice("vein: $msg")
+        1u8
+    } else if outcome.stop_reason == "cancelled" {
+        130u8
+    } else {
+        0u8
+    }
+    ui.close()
+    std.tasks.CancelSource.close(move src)
+    code
+}
+
+/// Minimal line REPL kept for environments where the full-screen TUI cannot start.
+fn repl_loop(force_yolo: bool, no_stats: bool) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys } {
+    let cwd: str = real_cwd()
+    let cfg: Config = load_config(cwd.clone())
+    let model_id: str = cfg.model.clone()
+    let mode: str = if cfg.mode == "plan" { "plan".clone() } else { "build".clone() }
+    let history: Vec<Message> = []
+    print_err("vein $VERSION · ${model_id} · $mode")
+    print_err("/help for commands · /exit to quit")
+    loop {
+        print_err("› ")
+        let .Some(line) = read_stdin_line() else { break }
+        let text: str = line.trim().clone()
+        if text.is_empty() { continue }
+        if text == "/exit" || text == "/quit" { break }
+        if text == "/help" {
+            print_err("/model [id]  show or switch model\n/mode [build|plan]  show or switch mode\n/new  clear conversation\n/exit  quit")
+            continue
+        }
+        if text == "/new" {
+            history.clear()
+            print_err("Started a new conversation.")
+            continue
+        }
+        if text == "/model" {
+            print_err("Model: $model_id")
+            continue
+        }
+        if text.starts_with("/model ") {
+            model_id = text[7u64..].trim().clone()
+            print_err("Model: $model_id")
+            continue
+        }
+        if text == "/mode" {
+            print_err("Mode: $mode")
+            continue
+        }
+        if text.starts_with("/mode ") {
+            let next: str = text[6u64..].trim().clone()
+            if next == "build" || next == "plan" {
+                mode = next
+                print_err("Mode: $mode")
+            } else {
+                print_err("Mode must be build or plan.")
+            }
+            continue
+        }
+        let rm: ResolvedModel = match resolve_model(cfg.clone(), model_id.clone()) {
+            .Ok(v) => v,
+            .Err(f) => { print_err("vein: ${f.message}"); continue },
+        }
+        let (key, bearer): (str, bool) = match resolve_credentials(rm.clone()) {
+            .Ok(v) => v,
+            .Err(f) => { print_err("vein: ${f.message}"); continue },
+        }
+        let approval: str = if force_yolo { "auto".clone() } else { cfg.approval.clone() }
+        let ui: Ui = new_cli_ui(cwd.clone(), approval, true)
+        let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
+        let tok: std.tasks.CancelToken = src.token()
+        let outcome: TurnOutcome = run_turn(ui, cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, text, tok)
+        history = outcome.history.clone()
+        ui.finish_turn()
+        if cfg.show_stats && !no_stats {
+            ui.stats(format_turn_stats(outcome.clone(), cfg.context_window))
+        }
+        if outcome.stop_reason == "error" {
+            let msg: str = outcome.error ?? "turn failed"
+            ui.notice("vein: $msg")
+        }
+        ui.close()
+        std.tasks.CancelSource.close(move src)
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.tasks.PoolTasks, http.DnsLookup, http.tls.Live, terminal.TermWakeSys, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+        let args: Vec<str> = std.os.args()
+        if args.len() == 0u64 {
+            return run_tui()
+        }
+        let cmd: str = args[0u64].clone()
+        if cmd == "--version" || cmd == "-V" {
+            print_out("vein $VERSION\n")
+            return 0u8
+        }
+        if cmd == "--help" || cmd == "-h" || cmd == "help" {
+            print_out(help_text())
+            return 0u8
+        }
+        if cmd == "run" {
+            return run_once(args.slice(1u64, args.len()))
+        }
+        if cmd == "models" {
+            return cmd_models()
+        }
+        if cmd == "sessions" {
+            return cmd_sessions()
+        }
+        if cmd == "init" {
+            return cmd_init(args.slice(1u64, args.len()))
+        }
+        if cmd == "acp" {
+            return run_acp()
+        }
+        if cmd == "repl" {
+            return repl_loop(false, false)
+        }
+        print_err("vein: unknown command \"$cmd\" (try `vein --help`)")
+        2u8
+    }
+}

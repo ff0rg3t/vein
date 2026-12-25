@@ -1,0 +1,212 @@
+namespace vein
+
+fn tui_test_state() -> TuiState {
+    let cfg: Config = default_config()
+    cfg.model = "mock/test-model"
+    let cfg2: Config = cfg
+    let sess: StoredSession = StoredSession {
+        id: "sess_test123456",
+        cwd: "/work/vein",
+        title: "New session",
+        created_at: 0i64,
+        updated_at: 0i64,
+        model: "mock/test-model",
+        mode: "build",
+        origin: "tui",
+        messages: [],
+        usage: Usage {},
+    }
+    TuiState {
+        cfg: cfg2,
+        model_id: "mock/test-model",
+        mode: "build",
+        cwd: "/work/vein",
+        session: sess,
+        input: tui.TextInputState.multiline(),
+        running: false,
+        items: [],
+        lines: [],
+        lines_version: u64.MAX,
+        lines_width: 0u64,
+        version: 1u64,
+        scroll_back: 0u64,
+        body_rows: 20u64,
+        merge_assistant: false,
+        merge_thought: false,
+        used: 0u64,
+        size: 128_000u64,
+        saved_chars: 0u64,
+        approval_visible: false,
+        approval_id: 0u64,
+        approval_title: "".clone(),
+        approval_detail: "".clone(),
+        approval_kind: "".clone(),
+        last_cols: 80u16,
+        last_rows: 24u16,
+    }
+}
+
+test "tui number and path formatting" {
+    assert format_count(0u64) == "0"
+    assert format_count(999u64) == "999"
+    assert format_count(1000u64) == "1,000"
+    assert format_count(12_345u64) == "12,345"
+    assert format_count(1_234_567u64) == "1,234,567"
+    assert format_tokens_short(999u64) == "999"
+    assert format_tokens_short(1500u64) == "1.5k"
+    assert format_tokens_short(128_000u64) == "128k"
+    assert format_tokens_short(2_300_000u64) == "2.3M"
+    assert context_percent(0u64, 128_000u64) == "0%"
+    assert context_percent(800u64, 128_000u64) == "0.6%"
+    assert context_percent(16_000u64, 128_000u64) == "12.5%"
+    assert context_percent(128_000u64, 128_000u64) == "100%"
+    assert short_id("sess_test123456") == "sess_test"
+    assert short_path_display("/work/vein") == "…/work/vein"
+    assert short_path_display("/") == "/"
+}
+
+test "tui lines group meta output and mark tools" {
+    let items: Vec<TuiItem> = [
+        TuiItem { kind: .Meta, text: "one".clone(), tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() },
+        TuiItem { kind: .Meta, text: "two".clone(), tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() },
+        TuiItem { kind: .User, text: "hello".clone(), tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() },
+        TuiItem { kind: .Tool, text: "Read a.txt (2 lines)".clone(), tool_id: "t1".clone(), tool_title: "Read a.txt".clone(), tool_kind: "read".clone(), tool_status: "completed".clone() },
+    ]
+    let lines: Vec<TuiLine> = build_lines(items, 40u64)
+    // Meta items are adjacent; one gap before User; one gap before Tool.
+    assert lines.len() == 6u64
+    assert lines[0u64].kind == LK_META && lines[1u64].kind == LK_META
+    assert lines[2u64].kind == LK_GAP
+    assert lines[3u64].kind == LK_USER && lines[3u64].first
+    assert lines[4u64].kind == LK_GAP
+    assert lines[5u64].kind == LK_TOOL_OK
+    // Completed tool whose summary begins with its title does not repeat the title.
+    assert build_lines([TuiItem { kind: .Tool, text: "Read a.txt (2 lines)".clone(), tool_id: "t".clone(), tool_title: "Read a.txt".clone(), tool_kind: "read".clone(), tool_status: "completed".clone() }], 40u64)[0u64].text == "Read a.txt (2 lines)"
+}
+
+test "tui wrapping stays within width" {
+    let text: str = "alpha beta gamma delta epsilon zeta eta theta iota kappa"
+    let lines: Vec<TuiLine> = build_lines([TuiItem { kind: .Assistant, text: text.clone(), tool_id: "".clone(), tool_title: "".clone(), tool_kind: "".clone(), tool_status: "".clone() }], 16u64)
+    assert lines.len() >= 3u64
+    for l in lines {
+        let w: u64 = std.text.str_width(l.text.clone())
+        assert w <= 16u64
+    }
+}
+
+test "tui events stream merge thoughts and tool updates" {
+    let s: TuiState = tui_test_state()
+    let _ = tui_on_message(mut s, TuiEvent { kind: "text".clone(), text: "Hel".clone() })
+    let _ = tui_on_message(mut s, TuiEvent { kind: "text".clone(), text: "lo".clone() })
+    assert s.items.len() == 1u64
+    assert s.items[0u64].text == "Hello"
+    let _ = tui_on_message(mut s, TuiEvent { kind: "thought".clone(), text: "one ".clone() })
+    let _ = tui_on_message(mut s, TuiEvent { kind: "thought".clone(), text: "two".clone() })
+    assert s.items.len() == 2u64
+    assert s.items[1u64].text == "one two"
+    let _ = tui_on_message(mut s, TuiEvent { kind: "tool_call".clone(), id: "c1".clone(), title: "Read a.txt".clone(), tool_kind: "read".clone(), status: "pending".clone() })
+    assert s.items.len() == 3u64 && s.items[2u64].kind is .Tool
+    let _ = tui_on_message(mut s, TuiEvent { kind: "tool_update".clone(), id: "c1".clone(), title: "Read a.txt".clone(), tool_kind: "read".clone(), status: "completed".clone(), text: "Read a.txt (2 lines)".clone() })
+    assert s.items[2u64].tool_status == "completed"
+    // Text after a tool call starts a new assistant item.
+    let _ = tui_on_message(mut s, TuiEvent { kind: "text".clone(), text: "Done".clone() })
+    assert s.items.len() == 4u64
+    assert s.items[3u64].kind is .Assistant
+    // Approval event opens the modal state.
+    let _ = tui_on_message(mut s, TuiEvent { kind: "approval".clone(), id: "7".clone(), title: "Edit a.txt".clone(), text: "{}".clone(), tool_kind: "edit".clone(), status: "pending".clone() })
+    assert s.approval_visible
+    assert s.approval_id == 7u64
+    assert s.approval_title == "Edit a.txt"
+}
+
+test "tui done event restores session and stats" {
+    let s: TuiState = tui_test_state()
+    let updated: StoredSession = StoredSession {
+        id: "sess_test123456",
+        cwd: "/work/vein",
+        title: "Fix parser".clone(),
+        created_at: 0i64,
+        updated_at: 100i64,
+        model: "mock/test-model",
+        mode: "build",
+        origin: "tui",
+        messages: [Message.user("fix it"), Message.assistant("Fixed.", [])],
+        usage: Usage { input_tokens: 500u64, output_tokens: 40u64, cache_read_tokens: 100u64, cache_write_tokens: 0u64, estimated: false },
+    }
+    let _ = tui_on_message(mut s, TuiEvent { kind: "done".clone(), status: "end_turn".clone(), old_text: std.json.encode<StoredSession>(updated.clone()), used: 900u64, size: 128_000u64, input_tokens: 500u64, output_tokens: 40u64, cache_tokens: 100u64, saved_chars: 4000u64, context_tokens: 900u64 })
+    assert !s.running
+    assert s.session.title == "Fix parser"
+    assert s.session.messages.len() == 2u64
+    assert s.saved_chars == 4000u64
+    assert s.used == 900u64
+    assert s.size == 128_000u64
+}
+
+test "tui approval modal keeps the latest request and blocks input" {
+    let s: TuiState = tui_test_state()
+    s.approval_visible = true
+    s.approval_id = 3u64
+    s.approval_title = "Edit a.txt".clone()
+    s.approval_detail = r#"{"file_path":"a.txt","old_string":"a","new_string":"b"}"#.clone()
+    s.approval_kind = "edit".clone()
+    let app = tui.TestApp.new<TuiEvent>(100u16, 30u16)
+    app.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app.contains("Approve tool")
+    assert app.contains("Edit a.txt")
+    assert app.contains("allow once")
+    assert app.contains("never")
+}
+
+test "tui draw welcome and sidebar at desktop size" {
+    let s: TuiState = tui_test_state()
+    let app = tui.TestApp.new<TuiEvent>(112u16, 34u16)
+    app.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app.contains("A coding agent in your terminal")
+    assert app.contains("explain this codebase")
+    assert app.contains("Efficiency")
+    assert app.contains("tokens saved")
+    assert app.contains("build mode")
+    assert app.contains("Pruned before the limit.")
+}
+
+test "tui hides sidebar on narrow screens" {
+    let s: TuiState = tui_test_state()
+    let app = tui.TestApp.new<TuiEvent>(80u16, 24u16)
+    app.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app.contains("A coding agent in your terminal")
+    assert app.contains("build mode")
+    assert app.contains("ctx 0%")
+    assert !app.contains("Efficiency")
+}
+
+test "tui draw renders transcript gutter and tool result" {
+    let s: TuiState = tui_test_state()
+    let _ = tui_on_message(mut s, TuiEvent { kind: "text".clone(), text: "Let me look.".clone() })
+    let _ = tui_on_message(mut s, TuiEvent { kind: "tool_call".clone(), id: "c1".clone(), title: "Read a.txt".clone(), tool_kind: "read".clone(), status: "pending".clone() })
+    let _ = tui_on_message(mut s, TuiEvent { kind: "tool_update".clone(), id: "c1".clone(), title: "Read a.txt".clone(), tool_kind: "read".clone(), status: "completed".clone(), text: "Read a.txt (2 lines)".clone() })
+    let _ = tui_on_message(mut s, TuiEvent { kind: "text".clone(), text: "It says hello.".clone() })
+    let app = tui.TestApp.new<TuiEvent>(112u16, 34u16)
+    app.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app.contains("Let me look.")
+    assert app.contains("Read a.txt (2 lines)")
+    assert app.contains("It says hello.")
+    assert app.contains("◆")
+}
+
+test "tui scrolling never goes past either end" {
+    let s: TuiState = tui_test_state()
+    s.lines = Vec.filled<TuiLine>(60u64, TuiLine { text: "x".clone(), kind: LK_ASSISTANT, first: false })
+    s.body_rows = 20u64
+    scroll_up(mut s)
+    assert s.scroll_back == 18u64
+    scroll_up(mut s)
+    assert s.scroll_back == 36u64
+    scroll_up(mut s)
+    assert s.scroll_back == 40u64
+    scroll_down(mut s)
+    assert s.scroll_back == 22u64
+    scroll_down(mut s)
+    assert s.scroll_back == 4u64
+    scroll_down(mut s)
+    assert s.scroll_back == 0u64
+}

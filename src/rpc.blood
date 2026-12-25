@@ -1,0 +1,61 @@
+/// JSON-RPC 2.0 envelopes for ACP (newline-delimited over stdio) and the small client link used
+/// for agent-to-client requests such as `session/request_permission`.
+namespace vein
+
+pub const JSONRPC_VERSION: str = "2.0"
+
+/// Inbound or outbound JSON-RPC message. `id`, `params`, `result` and `error` keep raw JSON text
+/// so the envelope can carry arbitrary payloads without an intermediate dynamic tree.
+@derive(std.Json)
+pub struct Envelope {
+    jsonrpc: str = "2.0",
+    @std.Json(raw: true, omit_empty: true) id: str = "",
+    @std.Json(omit_empty: true) method: str = "",
+    @std.Json(raw: true, omit_empty: true) params: str = "",
+    @std.Json(raw: true, omit_empty: true) result: str = "",
+    @std.Json(raw: true, omit_empty: true) error: str = "",
+}
+
+@derive(std.Json)
+pub struct RpcError {
+    code: i32,
+    message: str,
+    @std.Json(raw: true, omit_empty: true) data: str = "",
+}
+
+pub fn parse_envelope(line: str) -> Result<Envelope, std.json.Bad> {
+    try { .Ok(std.json.decode<Envelope>(line)?) } catch { e => .Err(e) }
+}
+
+fn error_json(code: i32, message: str, data_json: str) -> str {
+    std.json.encode<RpcError>(RpcError { code, message: message.clone(), data: data_json.clone() })
+}
+
+pub fn encode_result(id_raw: str, result_json: str) -> str {
+    std.json.encode<Envelope>(Envelope { id: id_raw.clone(), result: result_json.clone(), ..Envelope {} })
+}
+
+pub fn encode_error(id_raw: str, code: i32, message: str, data_json: str = "") -> str {
+    std.json.encode<Envelope>(Envelope { id: id_raw.clone(), error: error_json(code, message.clone(), data_json), ..Envelope {} })
+}
+
+pub fn encode_notification(method: str, params_json: str) -> str {
+    std.json.encode<Envelope>(Envelope { method: method.clone(), params: params_json.clone(), ..Envelope {} })
+}
+
+pub fn encode_request(id: u64, method: str, params_json: str) -> str {
+    let raw_id: str = "$id"
+    std.json.encode<Envelope>(Envelope { id: raw_id, method: method.clone(), params: params_json.clone(), ..Envelope {} })
+}
+
+pub fn id_as_u64(raw: str) -> Option<u64> {
+    parse_u64(raw.clone())
+}
+
+/// Writes one complete JSON-RPC line to stdout under a mutex shared by all tasks.
+pub fn send_line(lock: view std.sync.Shared<std.sync.Mutex<u64>>, line: str) needs { std.sys.Stdio } {
+    std.sync.Shared.with_mutex<u64, ()>(lock, { mut guard =>
+        let _ = guard
+        try { std.sys.Stdio.write_out("$line\n".clone())? } catch { std.sys.IoError { .. } => () }
+    })
+}

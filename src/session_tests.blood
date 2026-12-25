@@ -1,0 +1,70 @@
+namespace vein
+
+test "iso8601 formats utc timestamps" {
+    assert iso8601_utc(0i64) == "1970-01-01T00:00:00Z"
+    assert iso8601_utc(1_700_000_000i64) == "2023-11-14T22:13:20Z"
+    assert iso8601_utc(1_767_225_600i64) == "2026-01-01T00:00:00Z"
+    assert iso8601_utc(951_782_400i64) == "2000-02-29T00:00:00Z"
+}
+
+test "session ids are validated for file safety" {
+    assert safe_session_id("sess_abc-123.json")
+    assert !safe_session_id("../escape")
+    assert !safe_session_id("a/b")
+    assert !safe_session_id("")
+    assert !safe_session_id("..")
+    provide { std.sys.Clock.Live, std.sys.SystemProcess } {
+        let id: str = new_session_id()
+        assert safe_session_id(id.clone())
+        assert id.starts_with("sess_")
+    }
+}
+
+test "titles use the first line and clip" {
+    assert make_title("  Fix the parser\nwith details") == "Fix the parser"
+    let long: str = "a".repeat(200u64)
+    assert make_title(long).len == 72u64
+}
+
+test "sessions round-trip on disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("vein-session")?
+        let root: str = dir.path()
+        let s1: StoredSession = StoredSession {
+            id: "sess_one",
+            cwd: "/work",
+            title: "First task",
+            created_at: 100i64,
+            updated_at: 200i64,
+            model: "openai/gpt-5",
+            mode: "build",
+            messages: [Message.user("hello"), Message.assistant("hi", [])],
+            usage: Usage { input_tokens: 10u64, output_tokens: 5u64, cache_read_tokens: 0u64, cache_write_tokens: 0u64, estimated: false },
+        }
+        let s2: StoredSession = StoredSession {
+            id: "sess_two",
+            cwd: "/other",
+            title: "Second",
+            created_at: 300i64,
+            updated_at: 400i64,
+            model: "anthropic/claude",
+            mode: "plan",
+            messages: [],
+            usage: Usage {},
+        }
+        assert save_session_in(root.clone(), s1.clone()).is_ok()
+        assert save_session_in(root.clone(), s2.clone()).is_ok()
+        let loaded: Option<StoredSession> = load_session_in(root.clone(), "sess_one")
+        let .Some(got) = loaded else { assert(false); return }
+        assert got.title == "First task"
+        assert got.messages.len() == 2u64
+        assert got.messages[1u64].content == "hi"
+        assert got.updated_at == 200i64
+        assert load_session_in(root.clone(), "../etc/passwd").is_none()
+        let all: Vec<StoredSession> = list_sessions_in(root.clone())
+        assert all.len() == 2u64
+        assert all[0u64].id == "sess_two"
+        assert all[1u64].id == "sess_one"
+        dir.close()?
+    }
+}

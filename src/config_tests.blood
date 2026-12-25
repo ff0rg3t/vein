@@ -1,0 +1,58 @@
+namespace vein
+
+test "built-in providers resolve" {
+    let cfg: Config = default_config()
+    let .Ok(r) = resolve_model(cfg, "openrouter/anthropic/claude-sonnet-4.5") else { assert(false); return }
+    assert r.provider_id == "openrouter"
+    assert r.model == "anthropic/claude-sonnet-4.5"
+    assert r.kind == "openai"
+    assert r.base_url == "https://openrouter.ai/api/v1"
+    assert r.headers.len() == 2u64
+}
+
+test "anthropic provider is native" {
+    let cfg: Config = default_config()
+    let .Ok(r) = resolve_model(cfg, "anthropic/claude-sonnet-4.5") else { assert(false); return }
+    assert r.kind == "anthropic"
+    assert r.model == "claude-sonnet-4.5"
+}
+
+test "bare model uses configured provider" {
+    let cfg: Config = default_config()
+    cfg.provider = "openai"
+    let .Ok(r) = resolve_model(cfg, "gpt-5") else { assert(false); return }
+    assert r.provider_id == "openai"
+    assert r.model == "gpt-5"
+}
+
+test "missing model is reported" {
+    let cfg: Config = default_config()
+    let r: Result<ResolvedModel, Failure> = resolve_model(cfg, "")
+    assert r.is_err()
+}
+
+test "config overlay only changes named fields" {
+    let cfg: Config = default_config()
+    let parsed: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"model":"openai/gpt-5","maxTokens":2048,"providers":[{"id":"acme","baseUrl":"http://127.0.0.1:9000/v1"}]}"#)?) } catch { _ => .None }
+    let .Some(layer) = parsed else { assert(false); return }
+    let merged: Config = cfg
+    apply_layer(mut merged, layer)
+    assert merged.model == "openai/gpt-5"
+    assert merged.max_tokens == 2048u64
+    assert merged.max_input_tokens == 96_000u64
+    let .Ok(r) = resolve_model(merged, "") else { assert(false); return }
+    assert r.provider_id == "openai"
+    let .Ok(acme) = resolve_model(merged, "acme/local-model") else { assert(false); return }
+    assert acme.base_url == "http://127.0.0.1:9000/v1"
+    assert acme.kind == "openai"
+}
+
+test "model catalog includes default once" {
+    let cfg: Config = default_config()
+    cfg.model = "openai/gpt-5"
+    cfg.models = [ModelEntry { id: "openai/gpt-5", name: "GPT-5" }, ModelEntry { id: "anthropic/claude-sonnet-4.5", name: "" }]
+    let models: Vec<ModelEntry> = catalog_models(cfg)
+    assert models.len() == 2u64
+    assert models[0].name == "GPT-5"
+    assert models[1].name == "claude-sonnet-4.5"
+}
