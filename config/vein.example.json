@@ -1,21 +1,10 @@
 {
-  "model": "openrouter/anthropic/claude-sonnet-4.5",
-  "models": [
-    { "id": "openrouter/anthropic/claude-sonnet-4.5", "name": "Claude Sonnet 4.5" },
-    { "id": "anthropic/claude-sonnet-4.5", "name": "Claude Sonnet 4.5 (native)" },
-    { "id": "openai/gpt-5", "name": "GPT-5" }
-  ],
-  "providers": [
-    {
-      "id": "local",
-      "kind": "openai",
-      "baseUrl": "http://127.0.0.1:11434/v1",
-      "apiKeyEnv": ""
-    }
-  ],
+  "model": "weatmood/deepseek-v4.1-flash-1214",
+  "models": [],
+  "providers": [],
   "maxTokens": 8192,
-  "contextWindow": 128000,
-  "maxInputTokens": 96000,
+  "contextWindow": 1000000,
+  "maxInputTokens": 750000,
   "keepRecentToolResults": 4,
   "maxToolOutputChars": 12000,
   "readDefaultLines": 160,

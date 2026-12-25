@@ -10,11 +10,15 @@ pub struct HeaderPair {
 @derive(std.Json, std.Eq, std.Show)
 pub struct ProviderEntry {
     pub id: str = "",
+    /// Display name for the provider; built-ins use "WeaMood" and "OpenCode Zen".
+    pub name: str = "",
     /// `openai` for OpenAI-compatible chat completions, `anthropic` for the Messages API.
     pub kind: str = "openai",
     @std.Json(rename: "baseUrl") pub base_url: str = "",
     /// Environment variable holding the API key. Empty means none for local endpoints.
     @std.Json(rename: "apiKeyEnv") pub api_key_env: str = "",
+    /// Optional file holding the API key, used when the environment variable is unset.
+    @std.Json(rename: "apiKeyFile") pub api_key_file: str = "",
     pub headers: Vec<HeaderPair> = [],
     @std.Json(rename: "timeoutMs") pub timeout_ms: u64 = 600_000,
 }
@@ -23,6 +27,10 @@ pub struct ProviderEntry {
 pub struct ModelEntry {
     pub id: str,
     pub name: str = "",
+    /// Context window reported by the provider catalog; 0 means unknown.
+    @std.Json(rename: "contextWindow") pub context_window: u64 = 0,
+    /// Maximum output tokens reported by the provider catalog; 0 means unknown.
+    @std.Json(rename: "maxOutputTokens") pub max_output_tokens: u64 = 0,
 }
 
 /// Fully resolved runtime configuration.
@@ -78,24 +86,37 @@ struct ConfigLayer {
     @std.Json(rename: "showStats") show_stats: Option<bool> = Option.None,
 }
 
-fn provider_entry(id: str, kind: str, base_url: str, api_key_env: str) -> ProviderEntry {
-    ProviderEntry { id: id.clone(), kind: kind.clone(), base_url: base_url.clone(), api_key_env: api_key_env.clone(), headers: [], timeout_ms: 600_000 }
+fn provider_entry(id: str, name: str, base_url: str, api_key_env: str, api_key_file: str) -> ProviderEntry {
+    ProviderEntry {
+        id: id.clone(),
+        name: name.clone(),
+        kind: "openai".clone(),
+        base_url: base_url.clone(),
+        api_key_env: api_key_env.clone(),
+        api_key_file: api_key_file.clone(),
+        headers: [],
+        timeout_ms: 600_000,
+    }
 }
 
-/// Built-in provider catalog. A user config entry with the same id replaces the entry.
+/// Built-in provider catalog: WeaMood and OpenCode Zen. A user config entry with the same id
+/// replaces the entry (for example to point at a proxy or use a different key source).
 pub fn builtin_providers() -> Vec<ProviderEntry> {
     [
-        provider_entry("anthropic", "anthropic", "https://api.anthropic.com", "ANTHROPIC_API_KEY"),
-        provider_entry("openai", "openai", "https://api.openai.com/v1", "OPENAI_API_KEY"),
-        provider_entry("openrouter", "openai", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
-        provider_entry("deepseek", "openai", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
-        provider_entry("groq", "openai", "https://api.groq.com/openai/v1", "GROQ_API_KEY"),
-        provider_entry("xai", "openai", "https://api.x.ai/v1", "XAI_API_KEY"),
-        provider_entry("mistral", "openai", "https://api.mistral.ai/v1", "MISTRAL_API_KEY"),
-        provider_entry("together", "openai", "https://api.together.xyz/v1", "TOGETHER_API_KEY"),
-        provider_entry("gemini", "openai", "https://generativelanguage.googleapis.com/v1beta/openai", "GEMINI_API_KEY"),
-        provider_entry("ollama", "openai", "http://127.0.0.1:11434/v1", ""),
-        provider_entry("lmstudio", "openai", "http://127.0.0.1:1234/v1", ""),
+        provider_entry(
+            "weatmood",
+            "WeaMood",
+            "https://weatmood.com/v1",
+            "WEATMOOD_API_KEY",
+            "~/.config/opencode/secrets/weatmood.key",
+        ),
+        provider_entry(
+            "opencode",
+            "OpenCode Zen",
+            "https://opencode.ai/inference/openai/v1",
+            "OPENCODE_API_KEY",
+            "",
+        ),
     ]
 }
 
@@ -124,20 +145,29 @@ fn model_label(id: str) -> str {
     }
 }
 
+fn merge_model_entry(existing: ModelEntry, incoming: ModelEntry) -> ModelEntry {
+    ModelEntry {
+        id: incoming.id.clone(),
+        name: if incoming.name.is_empty() { existing.name.clone() } else { incoming.name.clone() },
+        context_window: if incoming.context_window == 0u64 { existing.context_window } else { incoming.context_window },
+        max_output_tokens: if incoming.max_output_tokens == 0u64 { existing.max_output_tokens } else { incoming.max_output_tokens },
+    }
+}
+
 fn upsert_model(mut list: Vec<ModelEntry>, entry: ModelEntry) {
     for i in 0..list.len() {
         if list[i].id == entry.id {
-            list[i] = entry.clone()
+            list[i] = merge_model_entry(list[i].clone(), entry.clone())
             return
         }
     }
-    list.push(entry.clone())
+    let name: str = if entry.name.is_empty() { model_label(entry.id.clone()) } else { entry.name.clone() }
+    list.push(ModelEntry { id: entry.id.clone(), name, context_window: entry.context_window, max_output_tokens: entry.max_output_tokens })
 }
 
 fn merge_models(mut base: Vec<ModelEntry>, overlay: Vec<ModelEntry>) {
     for m in overlay {
-        let entry = ModelEntry { id: m.id.clone(), name: if m.name.is_empty() { model_label(m.id.clone()) } else { m.name.clone() } }
-        upsert_model(mut base, entry)
+        upsert_model(mut base, m)
     }
 }
 
@@ -242,14 +272,50 @@ fn load_layer(path: str) -> Option<ConfigLayer> needs { std.sys.Fs, std.sys.Stdi
     }
 }
 
+/// Applies catalog limits for `cfg.model` unless the user set those budgets explicitly.
+/// Unknown/custom models keep the base defaults.
+fn apply_model_limits(mut cfg: Config, explicit_window: bool, explicit_input: bool, explicit_max_tokens: bool) {
+    let .Some(model) = find_catalog_model(cfg.clone(), cfg.model.clone()) else { return }
+    if model.context_window > 0u64 {
+        if !explicit_window { cfg.context_window = model.context_window }
+        if !explicit_input {
+            let base_window: u64 = if explicit_window { cfg.context_window } else { model.context_window }
+            cfg.max_input_tokens = (base_window / 4u64) * 3u64
+        }
+    }
+    if model.max_output_tokens > 0u64 && cfg.max_tokens > model.max_output_tokens {
+        cfg.max_tokens = model.max_output_tokens
+    }
+    let _ = explicit_max_tokens
+}
+
+fn find_catalog_model(cfg: Config, id: str) -> Option<ModelEntry> {
+    for m in catalog_models(cfg) {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
 /// Loads built-in defaults, the global config, then `<cwd>/.vein/config.json`, and applies
-/// `VEIN_MODEL`, `VEIN_MAX_TOKENS` and `VEIN_APPROVAL` environment overrides.
+/// `VEIN_MODEL`, `VEIN_MAX_TOKENS` and `VEIN_APPROVAL` environment overrides. When no model is
+/// configured, the first built-in model (`weatmood/deepseek-v4.1-flash-1214`) is used. Context
+/// budgets follow the selected model's catalog limits (75% of the window for input) unless set
+/// explicitly in config.
 pub fn load_config(cwd: str) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let cfg: Config = default_config()
+    let window_set: bool = false
+    let input_set: bool = false
+    let max_tokens_set: bool = false
     if load_layer(global_config_path()) is .Some(layer) {
+        if layer.context_window.is_some() { window_set = true }
+        if layer.max_input_tokens.is_some() { input_set = true }
+        if layer.max_tokens.is_some() { max_tokens_set = true }
         apply_layer(mut cfg, layer)
     }
     if load_layer(project_config_path(cwd)) is .Some(layer) {
+        if layer.context_window.is_some() { window_set = true }
+        if layer.max_input_tokens.is_some() { input_set = true }
+        if layer.max_tokens.is_some() { max_tokens_set = true }
         apply_layer(mut cfg, layer)
     }
     if std.sys.Env.var("VEIN_MODEL") is .Some(v) {
@@ -257,22 +323,32 @@ pub fn load_config(cwd: str) -> Config needs { std.sys.Fs, std.sys.Env, std.sys.
     }
     if std.sys.Env.var("VEIN_MAX_TOKENS") is .Some(v) {
         if parse_u64(v) is .Some(n) {
-            if n > 0u64 { cfg.max_tokens = n }
+            if n > 0u64 { cfg.max_tokens = n; max_tokens_set = true }
         }
     }
     if std.sys.Env.var("VEIN_APPROVAL") is .Some(v) {
         if !v.is_empty() { cfg.approval = v }
     }
-    if cfg.model.is_empty() && cfg.models.len() > 0u64 {
-        cfg.model = cfg.models[0u64].id.clone()
+    if cfg.model.is_empty() {
+        if cfg.models.len() > 0u64 {
+            cfg.model = cfg.models[0u64].id.clone()
+        } else {
+            let built: Vec<ModelEntry> = builtin_models()
+            if built.len() > 0u64 { cfg.model = built[0u64].id.clone() }
+        }
     }
+    apply_model_limits(mut cfg, window_set, input_set, max_tokens_set)
     if cfg.max_input_tokens == 0u64 { cfg.max_input_tokens = cfg.context_window }
     if cfg.max_input_tokens > cfg.context_window { cfg.max_input_tokens = cfg.context_window }
     if cfg.keep_recent_tool_results > 64u64 { cfg.keep_recent_tool_results = 64u64 }
     if cfg.read_default_lines == 0u64 { cfg.read_default_lines = 160u64 }
     if cfg.read_max_lines < cfg.read_default_lines { cfg.read_max_lines = cfg.read_default_lines }
     if cfg.max_tool_output_chars < 512u64 { cfg.max_tool_output_chars = 512u64 }
-    if cfg.max_tokens == 0u64 { cfg.max_tokens = 8192u64 }
+    if cfg.max_tokens == 0u64 {
+        cfg.max_tokens = 8192u64
+        let .Some(model) = find_catalog_model(cfg.clone(), cfg.model.clone()) else { return cfg }
+        if model.max_output_tokens > 0u64 { cfg.max_tokens = std.num.min<u64>(8192u64, model.max_output_tokens) }
+    }
     cfg
 }
 
@@ -284,6 +360,7 @@ pub struct ResolvedModel {
     pub kind: str,
     pub base_url: str,
     pub api_key_env: str,
+    pub api_key_file: str = "",
     pub headers: Vec<HeaderPair>,
     pub timeout_ms: u64,
     pub id: str,
@@ -322,56 +399,128 @@ pub fn resolve_model(cfg: Config, requested: str) -> Result<ResolvedModel, Failu
         return .Err(Failure.of("model \"$raw\" has an empty model name"))
     }
     let .Some(provider) = find_provider(cfg, provider_id) else {
-        return .Err(Failure.of("unknown provider \"$provider_id\"; add it to \"providers\" or use one of: anthropic, openai, openrouter, deepseek, groq, xai, mistral, together, gemini, ollama, lmstudio"))
+        return .Err(Failure.of("unknown provider \"$provider_id\"; built-ins are opencode (OpenCode Zen) and weatmood (WeaMood). Add a custom provider to \"providers\" in config."))
     }
     if provider.base_url.is_empty() {
         return .Err(Failure.of("provider \"$provider_id\" has no base_url"))
     }
     let kind: str = if provider.kind == "anthropic" { "anthropic" } else { "openai" }
     let headers: Vec<HeaderPair> = provider.headers.clone()
-    if provider.id == "openrouter" && !(headers.any { h => h.name == "HTTP-Referer" }) {
-        headers.push(HeaderPair { name: "HTTP-Referer", value: "https://github.com/ff0rg3t/vein" })
-        headers.push(HeaderPair { name: "X-Title", value: "vein" })
-    }
     .Ok(ResolvedModel {
         provider_id: provider_id.clone(),
         model: model.clone(),
         kind: kind.clone(),
         base_url: provider.base_url.clone(),
         api_key_env: provider.api_key_env.clone(),
+        api_key_file: provider.api_key_file.clone(),
         headers,
         timeout_ms: provider.timeout_ms,
         id: raw.clone(),
     })
 }
 
-/// Model ids offered in the T3 Code model picker and `vein models`.
+/// Model ids offered in the T3 Code model picker, TUI `/model`, and `vein models`.
+/// User-configured models come first; built-in WeaMood and OpenCode Zen catalogs fill in the rest,
+/// and the current model is always present.
 pub fn catalog_models(cfg: Config) -> Vec<ModelEntry> {
     let out: Vec<ModelEntry> = []
+    let built: Vec<ModelEntry> = builtin_models()
     for m in cfg.models {
-        let id = m.id.clone()
-        let name = if m.name.is_empty() { model_label(id.clone()) } else { m.name.clone() }
-        out.push(ModelEntry { id, name })
+        let name: str = if m.name.is_empty() { model_label(m.id.clone()) } else { m.name.clone() }
+        let entry: ModelEntry = ModelEntry { id: m.id.clone(), name, context_window: m.context_window, max_output_tokens: m.max_output_tokens }
+        let merged: bool = false
+        for b in built.clone() {
+            if b.id == entry.id {
+                out.push(merge_model_entry(b.clone(), entry.clone()))
+                merged = true
+                break
+            }
+        }
+        if !merged { out.push(entry) }
     }
-    if !cfg.model.is_empty() && !(out.any { m => m.id == cfg.model }) {
-        out.push(ModelEntry { id: cfg.model.clone(), name: model_label(cfg.model.clone()) })
-    }
-    if out.len() > 64u64 {
-        out.slice(0u64, 64u64)
-    } else {
-        out
-    }
-}
-
-/// True when a provider has a usable credential (or points at a local HTTP endpoint).
-pub fn has_credentials(resolved: ResolvedModel) -> bool needs { std.sys.Env } {
-    if resolved.kind == "anthropic" {
-        if std.sys.Env.var("ANTHROPIC_AUTH_TOKEN") is .Some(v) { if !v.is_empty() { return true } }
-    }
-    if !resolved.api_key_env.is_empty() {
-        if std.sys.Env.var(resolved.api_key_env) is .Some(v) {
-            if !v.is_empty() { return true }
+    for b in built {
+        if !(out.any { m => m.id == b.id }) {
+            out.push(b.clone())
         }
     }
-    resolved.base_url.starts_with("http://127.0.0.1") || resolved.base_url.starts_with("http://localhost")
+    if !cfg.model.is_empty() && !(out.any { m => m.id == cfg.model }) {
+        out.push(ModelEntry { id: cfg.model.clone(), name: model_label(cfg.model.clone()), context_window: 0u64, max_output_tokens: 0u64 })
+    }
+    if out.len() > 512u64 { out.slice(0u64, 512u64) } else { out }
+}
+
+fn is_local_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
+}
+
+fn expand_key_path(path: str) -> str needs { std.sys.Env } {
+    if path == "~" {
+        return std.sys.Env.var("HOME") ?? ""
+    }
+    if path.starts_with("~/") {
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        if !home.is_empty() { return "$home/${path[2u64..]}".clone() }
+    }
+    path.clone()
+}
+
+/// Reads an API key from `apiKeyFile`. Failures are treated as "no key here" so the caller can
+/// report the missing credential without leaking file contents.
+fn read_key_file(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let full: str = expand_key_path(path.clone())
+    if full.is_empty() { return "" }
+    let there: bool = std.sys.Fs.exists(full.clone()) ?? false
+    if !there { return "" }
+    let text: str = try { std.sys.Fs.read_text(full.clone())? } catch { _ => return "" }
+    text.trim().clone()
+}
+
+/// Resolves the provider credential. Environment variables win over `apiKeyFile`. Never returns
+/// an error message that contains a key.
+pub fn resolve_credentials(rm: ResolvedModel) -> Result<(str, bool), Failure> needs { std.sys.Env, std.sys.Fs } {
+    let key: str = ""
+    if !rm.api_key_env.is_empty() {
+        match std.sys.Env.var(rm.api_key_env.clone()) {
+            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
+            .None => (),
+        }
+    }
+    let bearer: bool = false
+    if key.is_empty() && rm.kind == "anthropic" {
+        match std.sys.Env.var("ANTHROPIC_AUTH_TOKEN") {
+            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone(); bearer = true },
+            .None => (),
+        }
+        if key.is_empty() {
+            match std.sys.Env.var("ANTHROPIC_API_KEY") {
+                .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
+                .None => (),
+            }
+        }
+    }
+    if key.is_empty() && !rm.api_key_file.is_empty() {
+        key = read_key_file(rm.api_key_file.clone())
+    }
+    if key.is_empty() && !is_local_url(rm.base_url.clone()) && (!rm.api_key_env.is_empty() || !rm.api_key_file.is_empty()) {
+        let hint: str = if !rm.api_key_env.is_empty() && !rm.api_key_file.is_empty() {
+            "set ${rm.api_key_env} in the environment or put the key in ${rm.api_key_file}"
+        } else if !rm.api_key_env.is_empty() {
+            "set ${rm.api_key_env} in the environment"
+        } else {
+            "put the key in ${rm.api_key_file}"
+        }
+        return .Err(Failure.of("missing API key for ${rm.provider_id}: $hint"))
+    }
+    if rm.kind == "anthropic" && !rm.base_url.contains("anthropic.com") && !key.is_empty() {
+        bearer = true
+    }
+    .Ok((key, bearer))
+}
+
+/// True when a provider has a usable credential (or needs none, such as a local endpoint).
+pub fn has_credentials(resolved: ResolvedModel) -> bool needs { std.sys.Env, std.sys.Fs } {
+    match resolve_credentials(resolved.clone()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }

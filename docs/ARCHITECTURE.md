@@ -26,7 +26,8 @@ for T3 Code and other ACP clients. There is no GUI.
 | --- | --- |
 | `src/main.blood` | Argument parsing, `run`, `models`, `sessions`, `init`, `repl`, entry wiring. |
 | `src/types.blood` | Provider-neutral `Message`, `ToolCall`, `Usage`, `Completion`, `Failure`. |
-| `src/config.blood` | Built-in provider catalog, layered JSON config, model resolution, credentials check. |
+| `src/config.blood` | Built-in provider catalog, layered JSON config, model resolution, model limits, credentials. |
+| `src/models.blood` | Built-in WeaMood and OpenCode Zen model catalogs with context/output limits. |
 | `src/util.blood` | UTF-8 clipping, token estimate, path helpers, real cwd. |
 | `src/context.blood` | Stable system prompt, `AGENTS.md` injection, request fitting and pruning. |
 | `src/provider.blood` | OpenAI-compatible chat completions and Anthropic Messages, streaming SSE, tool-call accumulation, error mapping. |
@@ -62,15 +63,26 @@ mutations inside the agent loop, so switching tools' schemas is not the only enf
 
 ## Providers
 
-`resolve_model` accepts `provider/model`. The first `/` splits the provider id, so OpenRouter slugs
-such as `openrouter/anthropic/claude-sonnet-4.5` work. Built-in providers: `anthropic` (native),
-`openai`, `openrouter`, `deepseek`, `groq`, `xai`, `mistral`, `together`, `gemini` (OpenAI-compatible
-endpoint), `ollama`, `lmstudio`. A config entry with the same `id` replaces a built-in entry;
-unknown ids can be added for custom gateways.
+`resolve_model` accepts `provider/model`; the first `/` splits the provider id. Only two providers
+are built in:
 
-Credentials come from the environment only (`apiKeyEnv`, or `ANTHROPIC_API_KEY` /
-`ANTHROPIC_AUTH_TOKEN` for Anthropic). Local `http://127.0.0.1` / `localhost` endpoints may omit a
-key. Missing credentials and provider errors never include a key.
+- `weatmood` (WeaMood, `https://weatmood.com/v1`, `WEATMOOD_API_KEY`, with the OpenCode key file
+  fallback `~/.config/opencode/secrets/weatmood.key`) — 13 models.
+- `opencode` (OpenCode Zen, `https://opencode.ai/inference/openai/v1`, `OPENCODE_API_KEY`) — 93 chat
+  models from the public inference catalog.
+
+`src/models.blood` holds both catalogs with display names, context windows and maximum output
+tokens. A custom provider with `kind: "openai"` (chat completions) or `kind: "anthropic"` (Messages
+API) can still be added under `providers`; an entry with a built-in `id` replaces that entry.
+`catalog_models` puts user-configured models first, merges user overrides with built-in limits, then
+lists the built-in catalogs and the active model, without duplicates.
+
+Credentials resolve in this order: `apiKeyEnv`, then `apiKeyFile` (with `~` expanded via `HOME`),
+and for custom Anthropic providers `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`. Local
+`http://127.0.0.1` / `localhost` endpoints may omit a key. Missing credentials and provider errors
+never include a key. `load_config` defaults an unset model to the first WeaMood model and derives
+`contextWindow` / `maxInputTokens` / `maxTokens` from the catalog unless those fields are set
+explicitly.
 
 Both providers request `stream: true`. If a server answers with JSON instead of SSE, the response
 is parsed as a buffered completion. SSE tool-call deltas are accumulated by index and re-emitted

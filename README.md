@@ -16,9 +16,9 @@ prompt caching where available.
   context meter and saved-token figure. No GUI.
 - **T3 Code ready.** `vein acp` is an ACP v1 agent over stdio; add it as a local ACP command in
   T3 Code and it appears with a model picker, modes, permissions and native sessions.
-- **Two provider shapes, many services.** Native Anthropic Messages API and OpenAI-compatible chat
-  completions cover Anthropic, OpenAI, OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, Gemini's
-  compatible endpoint, Ollama, LM Studio and custom gateways.
+- **Two built-in providers.** WeaMood and OpenCode Zen ship with their model catalogs, names and
+  context limits. Both speak OpenAI-compatible chat completions; custom OpenAI- or
+  Anthropic-compatible gateways can still be added in config.
 - **Small binary.** One Blood package, no Node or Python runtime, no hidden summarization calls.
 
 ![vein logo](vein_v_bordo.svg)
@@ -53,42 +53,63 @@ Dependencies are pinned in `package.lock`. The package pins the Blood compiler v
 
 ## First run
 
-Create a config. Built-in providers pick up their usual environment variables, so a minimal
-`~/.config/vein/config.json` is:
-
-```json
-{
-  "model": "openrouter/anthropic/claude-sonnet-4.5",
-  "models": [
-    { "id": "openrouter/anthropic/claude-sonnet-4.5", "name": "Claude Sonnet 4.5" },
-    { "id": "openai/gpt-5", "name": "GPT-5" }
-  ]
-}
-```
-
-Then, with `OPENROUTER_API_KEY` exported:
+WeaMood works without a config file when OpenCode's key file exists at
+`~/.config/opencode/secrets/weatmood.key`: vein reads it (or `WEATMOOD_API_KEY` if set) and defaults
+to `weatmood/deepseek-v4.1-flash-1214`. For OpenCode Zen, export `OPENCODE_API_KEY`. Then:
 
 ```sh
 vein
 ```
 
+A minimal optional config picks another model:
+
+```json
+{
+  "model": "opencode/gpt-6.1-sol"
+}
+```
+
 `vein` resumes the newest TUI session for the current directory if one exists. `vein init
-<provider/model>` writes a project-local `.vein/config.json`; `vein models` shows the effective
-catalog and whether each provider has credentials.
+<provider/model>` writes a project-local `.vein/config.json`; `vein models` lists all 106 built-in
+models with credential status and context window (and any custom models you add).
 
 A full example with every knob is in [`config/vein.example.json`](config/vein.example.json).
 Config loads in this order, later layers overriding only the keys they set:
 
-1. built-in provider catalog and defaults
+1. built-in providers and defaults
 2. `~/.config/vein/config.json` (or `$VEIN_CONFIG`, or `$XDG_CONFIG_HOME/vein/config.json`)
 3. `<workspace>/.vein/config.json`
 4. environment overrides: `VEIN_MODEL`, `VEIN_MAX_TOKENS`, `VEIN_APPROVAL`
 
-Providers are read from the environment, not stored in the config file: `ANTHROPIC_API_KEY` (or
-`ANTHROPIC_AUTH_TOKEN`), `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `GROQ_API_KEY`,
-`XAI_API_KEY`, `MISTRAL_API_KEY`, `TOGETHER_API_KEY`, `GEMINI_API_KEY`, or the `apiKeyEnv` you name
-for a custom provider. A provider with `kind: "anthropic"` talks to the Messages API; every other
-provider uses `/chat/completions`. A custom entry with the same `id` replaces a built-in one.
+### Providers
+
+Only two providers are built in:
+
+| Provider id | Name | Endpoint | Credential |
+| --- | --- | --- | --- |
+| `weatmood` | WeaMood | `https://weatmood.com/v1` | `WEATMOOD_API_KEY`, else `~/.config/opencode/secrets/weatmood.key` (via `apiKeyFile`) |
+| `opencode` | OpenCode Zen | `https://opencode.ai/inference/openai/v1` | `OPENCODE_API_KEY` |
+
+- **WeaMood** — 13 models from the author's OpenCode config (`deepseek-v4.1-flash-1214`,
+  `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash`, `deepseek-v4-pro-0813`, `qwen4-max`,
+  `qwen3.8-flash`, `kimi-k3`, `kimi-k3.1-pro`, `glm-5.3`, `glm-5.4`, `glm-5.3-flash`,
+  `minimax-m3.1-flash`, `gpt-6.3-astra`).
+- **OpenCode Zen** — 93 chat models from `https://opencode.ai/inference/v1/models` (Claude, GPT,
+  Gemini, Grok, Muse, Qwen, DeepSeek, Kimi, GLM, MiniMax, Mistral, Nemotron and free-tier models).
+  Paid models work with `OPENCODE_API_KEY`; free-tier models may be restricted to the OpenCode
+  client by OpenCode. T3 Code's provider picker caps its list at 64 entries, so later models can be
+  picked in the TUI/`vein models` or added as custom models in T3.
+
+Model ids use `provider/model`, for example `weatmood/deepseek-v4.1-flash-1214` or
+`opencode/claude-sonnet-5-5`. Each built-in model records the catalog's context window and maximum
+output. Unless you set `contextWindow` / `maxInputTokens` / `maxTokens` explicitly, vein uses the
+selected model's window and budgets 75% of it for input; when no model is configured it falls back
+to the first WeaMood model.
+
+Custom providers can still be added or override a built-in with an entry in `providers`:
+`{ "id": "acme", "kind": "openai", "baseUrl": "https://…/v1", "apiKeyEnv": "ACME_API_KEY", "apiKeyFile": "" }`.
+`kind` is `openai` (chat completions) or `anthropic` (Messages API). A config entry with the same
+`id` replaces the built-in entry, so include its full definition when overriding one.
 
 ## T3 Code
 
@@ -122,6 +143,10 @@ In non-interactive `run`, mutations are denied unless `--yolo` is passed or the 
 Inside the TUI, mutations open an approval modal (`y` once, `a` always for that tool this turn,
 `n` reject, `d` never for that tool this turn).
 
+`vein models` marks the active model with `*` and shows credential state plus the catalog context
+window, e.g. `weatmood/kimi-k3  (weatmood · ready · ctx 1M)` or `opencode/gpt-6.1-sol  (opencode ·
+missing key · ctx 1M)`.
+
 ## Terminal UI
 
 The TUI is described in [`docs/TUI.md`](docs/TUI.md): design direction, palette, layout, keymap,
@@ -147,9 +172,13 @@ vein is designed around sending fewer tokens every turn. The defaults:
 - before every model call, conversation history is fitted to `maxInputTokens` (96 000): oldest
   tool results are replaced by one-line stubs first, then whole old turns are dropped with a count
   note, then bodies are clipped
-- Anthropic's native endpoint gets `cache_control` breakpoints on the system prompt and last tool
-  definition plus the prompt-caching beta header; OpenAI-compatible providers benefit from the
-  stable tool/system prefix and their cache counters are reported
+- custom providers with `kind: "anthropic"` pointed at `api.anthropic.com` get `cache_control`
+  breakpoints on the system prompt and last tool definition plus the prompt-caching beta header;
+  OpenAI-compatible providers (WeaMood, OpenCode Zen and custom gateways) benefit from the stable
+  tool/system prefix and their cache counters are reported
+- context budgets follow the selected model's catalog window: by default the input budget is 75%
+  of that window (for example 750 000 tokens for a 1M model), unless `maxInputTokens` or
+  `contextWindow` is set explicitly
 
 The math and tuning knobs are in [`docs/TOKEN_EFFICIENCY.md`](docs/TOKEN_EFFICIENCY.md). "Tokens
 saved" is a local estimate from removed characters (`chars / 4`), not a billing figure.
@@ -222,6 +251,8 @@ v0.1.0 is a working harness, not a finished OpenCode replacement. Known limits:
   background work, subagents) are absent. T3 records context usage from `usage_update`, and
   vein's `PromptResponse` carries only `stopReason` (as in ACP v1).
 - **ACP `session/load` replays text only** (user/assistant chunks), not tool calls/results.
+- **Only WeaMood and OpenCode Zen are built-in providers.** Other services work only as custom
+  `providers` entries in config.
 - **MCP, skills, slash-command advertising and LSP are not built in.** `AGENTS.md` is the
   instruction mechanism; the TUI has its own slash commands, which are not advertised to ACP
   clients.

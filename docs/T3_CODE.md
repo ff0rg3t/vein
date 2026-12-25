@@ -16,10 +16,15 @@ requests ACP v2 first; vein replies with protocol version 1 and T3 falls back to
    # or copy build/vein somewhere on PATH, e.g. ~/.local/bin/vein
    ```
 
-2. Make sure the model and API keys are available to the T3 Code server process. Either create
-   `~/.config/vein/config.json` (or `<project>/.vein/config.json`) or set environment variables
-   such as `VEIN_MODEL` and `OPENROUTER_API_KEY`/`OPENAI_API_KEY`/`ANTHROPIC_API_KEY` in the
-   provider instance's environment. Example config: [`config/vein.example.json`](../config/vein.example.json).
+2. Make sure the provider credentials are available to the T3 Code server process. The built-in
+   providers are WeaMood and OpenCode Zen:
+   - WeaMood: set `WEATMOOD_API_KEY`, or rely on the OpenCode key file
+     `~/.config/opencode/secrets/weatmood.key` when it exists on the machine running T3 Code.
+   - OpenCode Zen: set `OPENCODE_API_KEY`.
+
+   Without a config, vein defaults to `weatmood/deepseek-v4.1-flash-1214`. To pick another model or
+   add a custom gateway, create `~/.config/vein/config.json` or `<project>/.vein/config.json`, or
+   set `VEIN_MODEL`. Example: [`config/vein.example.json`](../config/vein.example.json).
 
 3. In T3 Code open **Settings → Providers → Add provider → Show more → Local ACP command**:
 
@@ -47,9 +52,10 @@ requests ACP v2 first; vein replies with protocol version 1 and T3 falls back to
    }
    ```
 
-4. Start a thread and pick a model. vein reports its configured model catalog through ACP
-   `configOptions`; add other model ids under **Custom models** in T3 Code if they are not in
-   `models`. Models must still resolve through vein's provider config.
+4. Start a thread and pick a model. vein reports its 106 built-in models (plus any user models)
+   through ACP `configOptions`. T3 Code caps a select option at 64 choices, so later OpenCode Zen
+   models may need to be added under **Custom models** in T3 Code; they all remain available in the
+   TUI and `vein models`. Models must resolve through vein's provider config.
 
 ## What works
 

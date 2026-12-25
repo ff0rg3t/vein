@@ -1,28 +1,46 @@
 namespace vein
 
-test "built-in providers resolve" {
+test "built-in providers are weatmood and opencode zen" {
     let cfg: Config = default_config()
-    let .Ok(r) = resolve_model(cfg, "openrouter/anthropic/claude-sonnet-4.5") else { assert(false); return }
-    assert r.provider_id == "openrouter"
-    assert r.model == "anthropic/claude-sonnet-4.5"
-    assert r.kind == "openai"
-    assert r.base_url == "https://openrouter.ai/api/v1"
-    assert r.headers.len() == 2u64
+    assert cfg.providers.len() == 2u64
+    assert cfg.providers[0u64].id == "weatmood"
+    assert cfg.providers[1u64].id == "opencode"
+    let .Ok(wm) = resolve_model(cfg.clone(), "weatmood/deepseek-v4.1-flash-1214") else { assert(false); return }
+    assert wm.provider_id == "weatmood"
+    assert wm.model == "deepseek-v4.1-flash-1214"
+    assert wm.kind == "openai"
+    assert wm.base_url == "https://weatmood.com/v1"
+    assert wm.api_key_env == "WEATMOOD_API_KEY"
+    assert wm.api_key_file == "~/.config/opencode/secrets/weatmood.key"
+    let .Ok(oc) = resolve_model(cfg, "opencode/gpt-6.1-sol") else { assert(false); return }
+    assert oc.provider_id == "opencode"
+    assert oc.model == "gpt-6.1-sol"
+    assert oc.kind == "openai"
+    assert oc.base_url == "https://opencode.ai/inference/openai/v1"
+    assert oc.api_key_env == "OPENCODE_API_KEY"
+    assert oc.api_key_file == ""
 }
 
-test "anthropic provider is native" {
+test "removed built-ins are rejected but custom providers work" {
     let cfg: Config = default_config()
-    let .Ok(r) = resolve_model(cfg, "anthropic/claude-sonnet-4.5") else { assert(false); return }
-    assert r.kind == "anthropic"
-    assert r.model == "claude-sonnet-4.5"
+    let missing: Result<ResolvedModel, Failure> = resolve_model(cfg.clone(), "openai/gpt-5")
+    assert missing.is_err()
+    let parsed: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"providers":[{"id":"openai","baseUrl":"https://api.openai.com/v1","apiKeyEnv":"OPENAI_API_KEY"},{"id":"claude-proxy","kind":"anthropic","baseUrl":"https://proxy.example/v1","apiKeyEnv":"PROXY_KEY"}]}"#)?) } catch { _ => .None }
+    let .Some(layer) = parsed else { assert(false); return }
+    let merged: Config = cfg
+    apply_layer(mut merged, layer)
+    let .Ok(o) = resolve_model(merged.clone(), "openai/gpt-5") else { assert(false); return }
+    assert o.kind == "openai" && o.base_url == "https://api.openai.com/v1"
+    let .Ok(c) = resolve_model(merged, "claude-proxy/claude-sonnet-5") else { assert(false); return }
+    assert c.kind == "anthropic"
 }
 
 test "bare model uses configured provider" {
     let cfg: Config = default_config()
-    cfg.provider = "openai"
-    let .Ok(r) = resolve_model(cfg, "gpt-5") else { assert(false); return }
-    assert r.provider_id == "openai"
-    assert r.model == "gpt-5"
+    cfg.provider = "weatmood"
+    let .Ok(r) = resolve_model(cfg, "kimi-k3") else { assert(false); return }
+    assert r.provider_id == "weatmood"
+    assert r.model == "kimi-k3"
 }
 
 test "missing model is reported" {
@@ -33,26 +51,150 @@ test "missing model is reported" {
 
 test "config overlay only changes named fields" {
     let cfg: Config = default_config()
-    let parsed: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"model":"openai/gpt-5","maxTokens":2048,"providers":[{"id":"acme","baseUrl":"http://127.0.0.1:9000/v1"}]}"#)?) } catch { _ => .None }
+    let parsed: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"model":"weatmood/kimi-k3","maxTokens":2048,"providers":[{"id":"acme","baseUrl":"http://127.0.0.1:9000/v1"}]}"#)?) } catch { _ => .None }
     let .Some(layer) = parsed else { assert(false); return }
     let merged: Config = cfg
     apply_layer(mut merged, layer)
-    assert merged.model == "openai/gpt-5"
+    assert merged.model == "weatmood/kimi-k3"
     assert merged.max_tokens == 2048u64
     assert merged.max_input_tokens == 96_000u64
     let .Ok(r) = resolve_model(merged, "") else { assert(false); return }
-    assert r.provider_id == "openai"
+    assert r.provider_id == "weatmood"
+    assert r.model == "kimi-k3"
     let .Ok(acme) = resolve_model(merged, "acme/local-model") else { assert(false); return }
     assert acme.base_url == "http://127.0.0.1:9000/v1"
     assert acme.kind == "openai"
 }
 
-test "model catalog includes default once" {
+test "builtin catalogs include weatmood and opencode models" {
+    let models: Vec<ModelEntry> = builtin_models()
+    assert models.len() == 106u64
+    assert models[0u64].id == "weatmood/deepseek-v4.1-flash-1214"
+    assert models[0u64].context_window == 1_000_000u64
+    assert models[0u64].max_output_tokens == 393_216u64
+    assert models.any { m => m.id == "weatmood/kimi-k3.1-pro" && m.context_window == 1_048_576u64 }
+    assert models.any { m => m.id == "opencode/gpt-6.3-astra" && m.context_window == 1_050_000u64 }
+    assert models.any { m => m.id == "opencode/deepseek-v4.1-flash" && m.context_window == 1_000_000u64 }
+    assert models.any { m => m.id == "opencode/claude-sonnet-5-6" }
+}
+
+test "model catalog merges user overrides with builtin limits" {
     let cfg: Config = default_config()
-    cfg.model = "openai/gpt-5"
-    cfg.models = [ModelEntry { id: "openai/gpt-5", name: "GPT-5" }, ModelEntry { id: "anthropic/claude-sonnet-4.5", name: "" }]
+    cfg.models = [
+        ModelEntry { id: "weatmood/kimi-k3", name: "Kimi Override" },
+        ModelEntry { id: "acme/local", name: "Local" },
+    ]
+    cfg.model = "weatmood/deepseek-v4.1-flash-1214"
     let models: Vec<ModelEntry> = catalog_models(cfg)
-    assert models.len() == 2u64
-    assert models[0].name == "GPT-5"
-    assert models[1].name == "claude-sonnet-4.5"
+    assert models.len() == 107u64
+    assert models[0u64].id == "weatmood/kimi-k3"
+    assert models[0u64].name == "Kimi Override"
+    assert models[0u64].context_window == 1_048_576u64
+    assert models[1u64].id == "acme/local"
+    assert models[1u64].context_window == 0u64
+    let current_count: u64 = models.filter { m => m.id == "weatmood/deepseek-v4.1-flash-1214" }.len()
+    assert current_count == 1u64
+}
+
+test "model limits drive context budgets when not explicit" {
+    let cfg: Config = default_config()
+    cfg.model = "weatmood/kimi-k3"
+    apply_model_limits(mut cfg, false, false, false)
+    assert cfg.context_window == 1_048_576u64
+    assert cfg.max_input_tokens == 786_432u64
+    assert cfg.max_tokens == 8192u64
+    // Explicit window keeps the user's window but still derives a 75% input budget.
+    let cfg2: Config = default_config()
+    cfg2.model = "weatmood/kimi-k3"
+    cfg2.context_window = 131_072u64
+    apply_model_limits(mut cfg2, true, false, false)
+    assert cfg2.context_window == 131_072u64
+    assert cfg2.max_input_tokens == 98_304u64
+    // Explicit input budget is left alone.
+    let cfg3: Config = default_config()
+    cfg3.model = "weatmood/kimi-k3"
+    cfg3.max_input_tokens = 40_000u64
+    apply_model_limits(mut cfg3, false, true, false)
+    assert cfg3.context_window == 1_048_576u64
+    assert cfg3.max_input_tokens == 40_000u64
+    // Unknown models keep defaults.
+    let cfg4: Config = default_config()
+    cfg4.model = "custom/unknown"
+    apply_model_limits(mut cfg4, false, false, false)
+    assert cfg4.context_window == 128_000u64
+    assert cfg4.max_input_tokens == 96_000u64
+}
+
+test "credentials prefer environment and fall back to apiKeyFile" {
+    let env = std.sys.EnvMap.from([("WEATMOOD_API_KEY", "test-env-key"), ("HOME", "/home/tester")]) catch { _ => { assert(false); return } }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/home/tester/.config/opencode/secrets") ?? ()
+        std.sys.write_text("/home/tester/.config/opencode/secrets/weatmood.key", "test-file-key\n") ?? ()
+        let cfg: Config = default_config()
+        let .Ok(rm) = resolve_model(cfg.clone(), "weatmood/kimi-k3") else { assert(false); return }
+        let (key, bearer) = resolve_credentials(rm.clone()) catch { _ => { assert(false); return } }
+        assert key == "test-env-key" && !bearer
+        assert has_credentials(rm.clone())
+        let parsed: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"providers":[{"id":"weatmood","baseUrl":"https://weatmood.com/v1","apiKeyEnv":"MISSING_WEATMOOD_KEY","apiKeyFile":"~/.config/opencode/secrets/weatmood.key"}]}"#)?) } catch { _ => .None }
+        let .Some(layer) = parsed else { assert(false); return }
+        let merged: Config = cfg
+        apply_layer(mut merged, layer)
+        let .Ok(rm2) = resolve_model(merged.clone(), "weatmood/kimi-k3") else { assert(false); return }
+        let (key2, _) = resolve_credentials(rm2.clone()) catch { _ => { assert(false); return } }
+        assert key2 == "test-file-key"
+        assert has_credentials(rm2)
+        // Missing key file and env reports a helpful error without leaking anything.
+        let parsed2: Option<ConfigLayer> = try { .Some(std.json.decode<ConfigLayer>(r#"{"providers":[{"id":"weatmood","baseUrl":"https://weatmood.com/v1","apiKeyEnv":"MISSING_WEATMOOD_KEY","apiKeyFile":"/no/such/key"}]}"#)?) } catch { _ => .None }
+        let .Some(layer2) = parsed2 else { assert(false); return }
+        let merged2: Config = merged
+        apply_layer(mut merged2, layer2)
+        let .Ok(rm3) = resolve_model(merged2, "weatmood/kimi-k3") else { assert(false); return }
+        let missing: Result<(str, bool), Failure> = resolve_credentials(rm3.clone())
+        assert missing.is_err()
+        let .Err(f) = missing else { assert(false); return }
+        assert f.message.contains("missing API key for weatmood")
+        assert f.message.contains("MISSING_WEATMOOD_KEY")
+        assert !has_credentials(rm3)
+    }
+}
+
+test "load_config picks weatmood default and applies model limits" {
+    let env = std.sys.EnvMap.from([
+        ("VEIN_CONFIG", "/cfg/vein.json"),
+        ("HOME", "/home/tester"),
+        ("XDG_CONFIG_HOME", "/home/tester/.config"),
+        ("XDG_DATA_HOME", "/home/tester/.local/share"),
+    ]) catch { _ => { assert(false); return } }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/cfg") ?? ()
+        std.sys.Fs.make_dir_all("/work") ?? ()
+        // Empty config: default to the first WeaMood model and its 1M context window.
+        std.sys.write_text("/cfg/vein.json", "{}") ?? ()
+        let cfg: Config = load_config("/work")
+        assert cfg.model == "weatmood/deepseek-v4.1-flash-1214"
+        assert cfg.context_window == 1_000_000u64
+        assert cfg.max_input_tokens == 750_000u64
+        // A configured model uses its own catalog window.
+        std.sys.write_text("/cfg/vein.json", r#"{"model":"weatmood/kimi-k3"}"#) ?? ()
+        let cfg2: Config = load_config("/work")
+        assert cfg2.context_window == 1_048_576u64
+        assert cfg2.max_input_tokens == 786_432u64
+        // Explicit budgets win.
+        std.sys.write_text("/cfg/vein.json", r#"{"model":"weatmood/kimi-k3","contextWindow":131072}"#) ?? ()
+        let cfg3: Config = load_config("/work")
+        assert cfg3.context_window == 131_072u64
+        assert cfg3.max_input_tokens == 98_304u64
+        std.sys.write_text("/cfg/vein.json", r#"{"model":"weatmood/kimi-k3","maxInputTokens":40000}"#) ?? ()
+        let cfg4: Config = load_config("/work")
+        assert cfg4.context_window == 1_048_576u64
+        assert cfg4.max_input_tokens == 40_000u64
+        // Project config overrides the global one.
+        std.sys.write_text("/cfg/vein.json", "{}") ?? ()
+        std.sys.Fs.make_dir_all("/work/.vein") ?? ()
+        std.sys.write_text("/work/.vein/config.json", r#"{"model":"opencode/gpt-5.3-codex-spark"}"#) ?? ()
+        let cfg5: Config = load_config("/work")
+        assert cfg5.model == "opencode/gpt-5.3-codex-spark"
+        assert cfg5.context_window == 128_000u64
+        assert cfg5.max_input_tokens == 96_000u64
+    }
 }

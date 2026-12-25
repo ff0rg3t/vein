@@ -531,7 +531,7 @@ fn new_tui_session(cfg: Config, cwd: str, model_id: str, mode: str, now: i64, id
 }
 
 fn tui_submit(mut s: TuiState, queue: view std.sync.Shared<std.sync.Mutex<TuiJobQueue>>, inbox: view std.sync.Channel<TuiEvent>, shared: view std.sync.Shared<std.sync.Mutex<TuiShared>>, waker: terminal.Waker) -> bool
-    needs { std.sys.Env }
+    needs { std.sys.Env, std.sys.Fs }
 {
     if s.running { return false }
     let text: str = s.input.text().trim().clone()
@@ -622,7 +622,8 @@ fn run_tui_command(mut s: TuiState, text: str, queue: view std.sync.Shared<std.s
             for m in models {
                 let mark: str = if m.id == s.model_id { "◆" } else { " " }
                 let label: str = if m.name.is_empty() { m.id.clone() } else { "${m.name} (${m.id})" }
-                append_meta(mut s, "$mark ${label}")
+                let ctx: str = if m.context_window > 0u64 { "  ·  ctx ${format_tokens_short(m.context_window)}" } else { "" }
+                append_meta(mut s, "$mark ${label}$ctx")
             }
             return .Redraw
         }
@@ -773,16 +774,7 @@ fn format_count(n: u64) -> str {
 }
 
 fn format_tokens_short(n: u64) -> str {
-    if n < 1000u64 { "$n" }
-    else if n < 1_000_000u64 {
-        let whole: u64 = n / 1000u64
-        let tenth: u64 = (n % 1000u64) / 100u64
-        if tenth == 0u64 { "${whole}k" } else { "$whole.${tenth}k" }
-    } else {
-        let whole: u64 = n / 1_000_000u64
-        let tenth: u64 = (n % 1_000_000u64) / 100_000u64
-        if tenth == 0u64 { "${whole}M" } else { "$whole.${tenth}M" }
-    }
+    compact_tokens(n)
 }
 
 fn context_percent(used: u64, size: u64) -> str {

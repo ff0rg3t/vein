@@ -45,14 +45,15 @@ stays on disk for session loading and replay.
 
 ## Provider-side savings
 
-- **Anthropic native endpoint** (`api.anthropic.com`, or a provider whose `kind` is `anthropic`):
-  the system prompt and the last tool definition carry `cache_control: {"type": "ephemeral"}`, and
-  requests send `anthropic-beta: prompt-caching-2024-07-31`. Cache reads and writes come back in
-  `usage.cache_read_tokens` and `usage.cache_write_tokens`. Non-Anthropic URLs do not receive the
+- **Custom Anthropic provider on `api.anthropic.com`** (`kind: "anthropic"`): the system prompt and
+  the last tool definition carry `cache_control: {"type": "ephemeral"}`, and requests send
+  `anthropic-beta: prompt-caching-2024-07-31`. Cache reads and writes come back in
+  `usage.cache_read_tokens` and `usage.cache_write_tokens`. Other URLs do not receive the
   Anthropic-only fields or header.
-- **OpenAI-compatible endpoints**: the stable prefix (tools + system) is ordered identically
-  every call, which lets automatic prefix caches hit. OpenRouter, OpenAI and DeepSeek cached-token
-  counts are read from `prompt_tokens_details.cached_tokens` or `prompt_cache_hit_tokens`.
+- **OpenAI-compatible endpoints (WeaMood, OpenCode Zen, custom gateways)**: the stable prefix
+  (tools + system) is ordered identically every call, which lets automatic prefix caches hit.
+  Cached-token counts are read from `prompt_tokens_details.cached_tokens` or
+  `prompt_cache_hit_tokens` when the gateway reports them.
 - **Reasoning tokens** are streamed to the UI/TUI and counted in usage, but are not stored in the
   conversation sent back to the model on later turns.
 
@@ -70,14 +71,15 @@ stays on disk for session loading and replay.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `maxInputTokens` | 96000 | Soft input budget for system + tools + conversation. Lower saves more per call; raise if you need longer uninterrupted context. |
-| `contextWindow` | 128000 | Window advertised to UIs; `maxInputTokens` is clamped to it. |
+| `maxInputTokens` | 75% of the model's catalog window | Soft input budget for system + tools + conversation. When unset in config it follows the selected model's `limit.context` at 75% (e.g. 750 000 for a 1M model); unknown models fall back to 96 000. Lower saves more per call; raise if you need longer uninterrupted context. |
+| `contextWindow` | model's catalog window | Window advertised to UIs and used for the 75% input budget; unknown models fall back to 128 000. `maxInputTokens` is clamped to it. Setting it explicitly keeps that window but still derives the 75% input budget unless `maxInputTokens` is also set. |
 | `keepRecentToolResults` | 4 | More recent tool output kept verbatim before older results are stubbed. |
 | `maxToolOutputChars` | 12000 | Per-result ceiling for every tool. |
 | `readDefaultLines` / `readMaxLines` | 160 / 400 | Read paging limits. |
 | `agentsMdChars` | 6000 | Cap on project instructions injected into the system prompt; `0` disables them. |
-| `maxTokens` | 8192 | Output ceiling requested from the provider. |
+| `maxTokens` | 8192 | Output ceiling requested from the provider; clamped to the model's catalog `limit.output` when that is smaller. |
 
+Built-in model limits come from the WeaMood list and `https://opencode.ai/inference/v1/models`.
 There is no hidden compression model call: pruning is deterministic and local, so saving tokens
 never triggers an extra request. The trade-off is that pruned details must be re-read with a tool
 if the model needs them later; the stub text says so explicitly.

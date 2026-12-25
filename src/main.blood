@@ -41,7 +41,8 @@ fn cmd_models() -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs, std.sys.St
             },
             .Err(f) => "unavailable: ${f.message}",
         }
-        print_out("$marker ${m.id}  ($status)\n")
+        let ctx: str = if m.context_window > 0u64 { " · ctx ${compact_tokens(m.context_window)}" } else { "" }
+        print_out("$marker ${m.id}  ($status$ctx)\n")
     }
     0u8
 }
@@ -67,7 +68,7 @@ fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs
     }
     let model: str = args[0u64].clone()
     let .Ok(rm) = resolve_model(default_config(), model.clone()) else {
-        print_err("Unknown provider in \"$model\". Use provider/model, for example openrouter/anthropic/claude-sonnet-4.5")
+        print_err("Unknown provider in \"$model\". Use provider/model, for example weatmood/kimi-k3 or opencode/gpt-6.1-sol")
         return 2u8
     }
     let cwd: str = real_cwd()

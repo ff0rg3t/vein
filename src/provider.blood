@@ -1,6 +1,5 @@
-/// Model providers. Two wire formats cover the ecosystem: OpenAI-compatible chat completions
-/// (OpenAI, OpenRouter, DeepSeek, Groq, xAI, Mistral, Together, Gemini's compat endpoint, Ollama,
-/// LM Studio and custom gateways) and Anthropic's native Messages API with prompt caching.
+/// Model providers. Built-ins (WeaMood, OpenCode Zen) and custom gateways speak OpenAI-compatible
+/// chat completions; custom `kind: "anthropic"` providers use the Messages API with prompt caching.
 namespace vein
 
 // ---------- Shared helpers ----------
@@ -9,43 +8,6 @@ fn fail_cancelled() -> Failure {
     let f: Failure = Failure.of("cancelled")
     f.cancelled = true
     f
-}
-
-fn is_local_url(url: str) -> bool {
-    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
-}
-
-/// Resolves the provider credential from the environment. Never returns an error message that
-/// contains a key.
-fn resolve_credentials(rm: ResolvedModel) -> Result<(str, bool), Failure> needs { std.sys.Env } {
-    let key: str = ""
-    if !rm.api_key_env.is_empty() {
-        match std.sys.Env.var(rm.api_key_env.clone()) {
-            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
-            .None => (),
-        }
-    }
-    let bearer: bool = false
-    if key.is_empty() && rm.kind == "anthropic" {
-        match std.sys.Env.var("ANTHROPIC_AUTH_TOKEN") {
-            .Some(v) => if !v.trim().is_empty() { key = v.trim().clone(); bearer = true },
-            .None => (),
-        }
-        if key.is_empty() {
-            match std.sys.Env.var("ANTHROPIC_API_KEY") {
-                .Some(v) => if !v.trim().is_empty() { key = v.trim().clone() },
-                .None => (),
-            }
-        }
-    }
-    if key.is_empty() && !rm.api_key_env.is_empty() && !is_local_url(rm.base_url.clone()) {
-        let env_name: str = if rm.api_key_env.is_empty() { "ANTHROPIC_API_KEY".clone() } else { rm.api_key_env.clone() }
-        return .Err(Failure.of("missing API key for ${rm.provider_id}: set $env_name in the environment"))
-    }
-    if rm.kind == "anthropic" && !rm.base_url.contains("anthropic.com") && !key.is_empty() {
-        bearer = true
-    }
-    .Ok((key, bearer))
 }
 
 fn trim_trailing_slash(s: str) -> str {
