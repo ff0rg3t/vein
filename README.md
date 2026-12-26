@@ -155,7 +155,11 @@ commands and the unslop review. Highlights:
 - transcript with a continuous vein gutter; thoughts are muted, tool calls are summarized in place
 - sidebar with session, context bar, **Efficiency** (estimated tokens saved this session) and keys
 - responsive layout: sidebar hides below 100 columns or 30 rows; welcome state at 80×24 is tested
-- `/model`, `/mode build|plan`, `/new`, `/sessions`, `/resume <id>`, `/help`, `/exit`
+- model picker overlay on `/model`: type to filter across names/ids/providers, `↑↓` move, `Tab`
+  cycles All / WeaMood / OpenCode Zen, `Enter` selects, `Esc` cancels. `/model <query>` opens it
+  pre-filtered; `/model provider/model` switches directly. The active model is highlighted and
+  switching updates context/output budgets to that model's catalog limits.
+- `/mode build|plan`, `/new`, `/sessions`, `/resume <id>`, `/help`, `/exit`
 - `PgUp`/`PgDn` scroll; `Shift+Enter` inserts a newline; `Ctrl+C` clears the composer or quits when
   idle. A running turn cannot be cancelled from the TUI yet.
 
@@ -169,9 +173,9 @@ vein is designed around sending fewer tokens every turn. The defaults:
 - bounded tool results: `read` 160 lines default / 400 max, `grep` 100 matches default, `glob` 300
   paths, `bash` tail-limited to `maxToolOutputChars` (12 000 chars; errors at the end survive),
   `edit`/`write` return only a compact confirmation to the model while diffs go to the UI
-- before every model call, conversation history is fitted to `maxInputTokens` (96 000): oldest
-  tool results are replaced by one-line stubs first, then whole old turns are dropped with a count
-  note, then bodies are clipped
+- before every model call, conversation history is fitted to `maxInputTokens` (75% of the selected
+  model's catalog window, 96 000 for unknown models): oldest tool results are replaced by one-line
+  stubs first, then whole old turns are dropped with a count note, then bodies are clipped
 - custom providers with `kind: "anthropic"` pointed at `api.anthropic.com` get `cache_control`
   breakpoints on the system prompt and last tool definition plus the prompt-caching beta header;
   OpenAI-compatible providers (WeaMood, OpenCode Zen and custom gateways) benefit from the stable

@@ -73,6 +73,14 @@ steps of bordeaux; it is hidden below 56 columns.
   dimmed backdrop. Contains tool title, kind, a 4-row quiet detail box with the raw arguments
   clipped to 480 characters, and keycap choices `y allow once`, `a always`, `n reject`,
   `d never`. `Esc` rejects once.
+- **Model picker:** centred overlay (max width 78) on `/model`. Header shows `Select model` and
+  `position / matches`; provider chips (`All`, `WeaMood`, `OpenCode`) show counts with the active
+  filter raised; a single-line search input filters fuzzy across name, id and provider; a fixed
+  list (8 rows on short terminals, 10 on ≥26 rows, 12 on ≥32 rows) shows display name on the left and
+  `provider · context` on the right, with `◆` on the current model and `›` on the highlighted row.
+  A muted detail line shows the highlighted model's full id; the key row lists
+  `↑↓ move`, `enter select`, `tab provider`, `esc cancel`. Empty results keep the same frame with a
+  concise hint instead of collapsing.
 
 ## Interaction
 
@@ -84,12 +92,21 @@ steps of bordeaux; it is hidden below 56 columns.
 | `y` / `a` / `n` / `d` / `Esc` | answer approval modal (allow once, allow for tool this turn, reject, reject for tool this turn, reject) |
 | `Ctrl+C` | clear non-empty composer; when empty and idle, quit. Ignored while a turn is running so the worker can settle before exit |
 | `/help` | list commands and keys |
-| `/model [provider/model]` | list configured models or switch model |
+| `/model` | open the model picker |
+| `/model <query>` | open the picker pre-filtered by a bare word/query |
+| `/model <provider/model>` | switch directly (same as picking and pressing Enter) |
 | `/mode [build\|plan]` | show or switch mode (plan is read-only) |
 | `/new` | start a fresh TUI session |
 | `/sessions` | list saved TUI sessions for this workspace |
 | `/resume <id>` | load a saved TUI session |
 | `/exit`, `/quit` | quit |
+
+Model picker keys: type to filter (fuzzy terms across id, name and provider), `↑`/`↓` move with
+wrap-around, `PgUp`/`PgDn` jump 8 rows, `Tab` / `Shift+Tab` cycle provider scope
+(All → WeaMood → OpenCode Zen), `Enter` selects, `Esc` or `Ctrl+C` closes. Opening the picker
+highlights the active model; changing the query selects the best-ranked match. Selecting a model
+resolves credentials first and updates `cfg.contextWindow`, `maxInputTokens` and `maxTokens` to the
+new model's catalog limits (with the sidebar context bar following the new window).
 
 Text is sanitized with `terminal.has_term_hazard` / `terminal.sanitize_visible` before it enters
 the transcript or approval modal, so model or tool output cannot inject terminal control

@@ -41,6 +41,10 @@ fn tui_test_state() -> TuiState {
         approval_title: "".clone(),
         approval_detail: "".clone(),
         approval_kind: "".clone(),
+        picker_visible: false,
+        picker_query: tui.TextInputState.single_line(),
+        picker_index: 0u64,
+        picker_filter: PICKER_FILTER_ALL,
         last_cols: 80u16,
         last_rows: 24u16,
     }
@@ -209,4 +213,79 @@ test "tui scrolling never goes past either end" {
     assert s.scroll_back == 4u64
     scroll_down(mut s)
     assert s.scroll_back == 0u64
+}
+
+test "tui model picker filters by provider and fuzzy query" {
+    let cfg: Config = default_config()
+    let all: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_ALL, "")
+    assert all.len() == 106u64
+    let wm: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_WEATMOOD, "")
+    assert wm.len() == 13u64
+    assert wm[0u64].id == "weatmood/deepseek-v4.1-flash-1214"
+    let oc: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_OPENCODE, "")
+    assert oc.len() == 93u64
+    assert picker_filter_count(cfg.clone(), PICKER_FILTER_ALL) == 106u64
+    assert picker_filter_count(cfg.clone(), PICKER_FILTER_WEATMOOD) == 13u64
+    assert picker_filter_count(cfg.clone(), PICKER_FILTER_OPENCODE) == 93u64
+    let kimi: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_ALL, "kimi k3")
+    assert kimi.len() >= 2u64
+    assert kimi[0u64].id.contains("kimi-k3")
+    let sonnet: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_OPENCODE, "sonnet")
+    assert sonnet.len() >= 1u64
+    for m in sonnet.clone() {
+        assert m.id.starts_with("opencode/")
+    }
+    let none: Vec<ModelEntry> = model_picker_models(cfg, PICKER_FILTER_ALL, "zzzzzz-no-model")
+    assert none.len() == 0u64
+}
+
+test "tui picker opens on the active model and applies a filtered selection" {
+    let s: TuiState = tui_test_state()
+    s.cfg = with_model(default_config(), "weatmood/kimi-k3")
+    s.model_id = "weatmood/kimi-k3".clone()
+    s.session.model = "weatmood/kimi-k3".clone()
+    open_model_picker(mut s, "")
+    assert s.picker_visible
+    let rows: Vec<ModelEntry> = model_picker_models(s.cfg.clone(), PICKER_FILTER_ALL, "")
+    assert rows[s.picker_index].id == "weatmood/kimi-k3"
+    // Typing a query and applying selects the top filtered match.
+    s.picker_query.clear()
+    let _ = s.picker_query.insert("claude sonnet 5")
+    s.picker_index = 0u64
+    let env = std.sys.EnvMap.from([("OPENCODE_API_KEY", "test-key")]) catch { _ => { assert(false); return } }
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        picker_apply_selection(mut s)
+    }
+    assert !s.picker_visible
+    assert s.model_id.starts_with("opencode/claude-sonnet-5")
+    assert s.session.model == s.model_id
+    assert s.cfg.model == s.model_id
+    assert s.size == s.cfg.context_window
+    assert s.items.len() > 0u64
+    assert s.items[s.items.len() - 1u64].text == "Model set to ${s.model_id}"
+}
+
+test "tui picker overlay renders filters, rows and keys" {
+    let s: TuiState = tui_test_state()
+    s.cfg = with_model(default_config(), "weatmood/deepseek-v4.1-flash-1214")
+    s.model_id = "weatmood/deepseek-v4.1-flash-1214".clone()
+    open_model_picker(mut s, "kimi")
+    let app = tui.TestApp.new<TuiEvent>(112u16, 34u16)
+    app.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app.contains("Select model")
+    assert app.contains("All 106")
+    assert app.contains("WeaMood 13")
+    assert app.contains("OpenCode 93")
+    assert app.contains("kimi")
+    assert app.contains("Kimi K3")
+    assert app.contains("weatmood/kimi-k3")
+    assert app.contains("enter")
+    assert app.contains("tab")
+    assert !app.contains("DeepSeek V4.1 Flash 1214")
+    // No results state still keeps the modal readable.
+    s.picker_query.clear()
+    let _ = s.picker_query.insert("zzzzzz")
+    let app2 = tui.TestApp.new<TuiEvent>(80u16, 24u16)
+    app2.draw { mut v => { tui_draw(mut s, mut v); } }
+    assert app2.contains("No matching models")
 }

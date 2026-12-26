@@ -79,9 +79,10 @@ fn cmd_init(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs
         return 1u8
     }
     std.sys.Fs.make_dir_all(dir.clone()) ?? ()
-    let body: str = "{\n  \"model\": \"$model\",\n  \"models\": [\n    { \"id\": \"$model\", \"name\": \"${rm.model}\" }\n  ],\n  \"maxInputTokens\": 96000,\n  \"keepRecentToolResults\": 4,\n  \"maxToolOutputChars\": 12000\n}\n"
+    let _ = rm
+    let body: str = "{\n  \"model\": \"$model\"\n}\n"
     std.sys.Fs.write_atomic(path.clone(), body.clone()) ?? ()
-    print_out("Wrote $path\nSet the provider key in your environment, then run `vein`.\n")
+    print_out("Wrote $path\nSet the provider key, then run `vein`.\n")
     0u8
 }
 
@@ -157,15 +158,16 @@ fn run_once(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.FsSys, std.sys.Fs
         .Ok(v) => v,
         .Err(f) => { print_err("vein: ${f.message}"); return 1u8 },
     }
-    let approval: str = if yolo { "auto".clone() } else { cfg.approval.clone() }
+    let run_cfg: Config = if rm.id == cfg.model { cfg.clone() } else { with_model(cfg.clone(), rm.id.clone()) }
+    let approval: str = if yolo { "auto".clone() } else { run_cfg.approval.clone() }
     let ui: Ui = new_cli_ui(cwd.clone(), approval, false)
     let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
     let tok: std.tasks.CancelToken = src.token()
     let history: Vec<Message> = []
-    let outcome: TurnOutcome = run_turn(ui, cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, prompt, tok)
+    let outcome: TurnOutcome = run_turn(ui, run_cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, prompt, tok)
     ui.finish_turn()
-    if cfg.show_stats && !no_stats {
-        ui.stats(format_turn_stats(outcome.clone(), cfg.context_window))
+    if run_cfg.show_stats && !no_stats {
+        ui.stats(format_turn_stats(outcome.clone(), run_cfg.context_window))
     }
     let code: u8 = if outcome.stop_reason == "error" {
         let msg: str = outcome.error ?? "turn failed"
@@ -236,15 +238,16 @@ fn repl_loop(force_yolo: bool, no_stats: bool) -> u8 needs { std.sys.Env, std.sy
             .Ok(v) => v,
             .Err(f) => { print_err("vein: ${f.message}"); continue },
         }
-        let approval: str = if force_yolo { "auto".clone() } else { cfg.approval.clone() }
+        let run_cfg: Config = if rm.id == cfg.model { cfg.clone() } else { with_model(cfg.clone(), rm.id.clone()) }
+        let approval: str = if force_yolo { "auto".clone() } else { run_cfg.approval.clone() }
         let ui: Ui = new_cli_ui(cwd.clone(), approval, true)
         let src: std.tasks.CancelSource = std.tasks.CancelSource.new()
         let tok: std.tasks.CancelToken = src.token()
-        let outcome: TurnOutcome = run_turn(ui, cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, text, tok)
+        let outcome: TurnOutcome = run_turn(ui, run_cfg.clone(), rm, key, bearer, cwd.clone(), mode.clone(), history, text, tok)
         history = outcome.history.clone()
         ui.finish_turn()
-        if cfg.show_stats && !no_stats {
-            ui.stats(format_turn_stats(outcome.clone(), cfg.context_window))
+        if run_cfg.show_stats && !no_stats {
+            ui.stats(format_turn_stats(outcome.clone(), run_cfg.context_window))
         }
         if outcome.stop_reason == "error" {
             let msg: str = outcome.error ?? "turn failed"

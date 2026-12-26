@@ -925,13 +925,14 @@ fn handle_prompt(out_lock: view std.sync.Shared<std.sync.Mutex<u64>>, id: str, p
         },
     }
     let sdir: str = sessions_dir()
+    let run_cfg: Config = if rm.id == cfg.model { cfg.clone() } else { with_model(cfg.clone(), rm.id.clone()) }
     let payload: PromptPayload = PromptPayload {
         ui,
         src,
         req_id: id.clone(),
         session_id: sid.clone(),
         cwd: data.cwd.clone(),
-        cfg,
+        cfg: run_cfg,
         rm,
         key,
         bearer,

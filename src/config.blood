@@ -296,6 +296,28 @@ fn find_catalog_model(cfg: Config, id: str) -> Option<ModelEntry> {
     .None
 }
 
+/// Returns `cfg` switched to `model_id` with context/output budgets derived from that model's
+/// catalog limits (unknown models fall back to 128k context / 96k input). Used when the active
+/// model changes at runtime (TUI `/model`, ACP config, CLI `--model`, session resume) so budgeting
+/// and ACP context reports follow the selected model.
+pub fn with_model(base: Config, model_id: str) -> Config {
+    let cfg: Config = base.clone()
+    if !model_id.is_empty() { cfg.model = model_id.clone() }
+    let has_limits: bool = match find_catalog_model(cfg.clone(), cfg.model.clone()) {
+        .Some(m) => m.context_window > 0u64 || m.max_output_tokens > 0u64,
+        .None => false,
+    }
+    if has_limits {
+        apply_model_limits(mut cfg, false, false, false)
+    } else {
+        cfg.context_window = 128_000u64
+        cfg.max_input_tokens = 96_000u64
+    }
+    if cfg.max_input_tokens == 0u64 { cfg.max_input_tokens = cfg.context_window }
+    if cfg.max_input_tokens > cfg.context_window { cfg.max_input_tokens = cfg.context_window }
+    cfg
+}
+
 /// Loads built-in defaults, the global config, then `<cwd>/.vein/config.json`, and applies
 /// `VEIN_MODEL`, `VEIN_MAX_TOKENS` and `VEIN_APPROVAL` environment overrides. When no model is
 /// configured, the first built-in model (`weatmood/deepseek-v4.1-flash-1214`) is used. Context

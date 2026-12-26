@@ -75,7 +75,10 @@ are built in:
 tokens. A custom provider with `kind: "openai"` (chat completions) or `kind: "anthropic"` (Messages
 API) can still be added under `providers`; an entry with a built-in `id` replaces that entry.
 `catalog_models` puts user-configured models first, merges user overrides with built-in limits, then
-lists the built-in catalogs and the active model, without duplicates.
+lists the built-in catalogs and the active model, without duplicates. `with_model` re-derives
+`contextWindow` / `maxInputTokens` / `maxTokens` when the active model changes at runtime (TUI
+picker, ACP session config, CLI `--model`, resumed sessions), while an unchanged model keeps any
+explicit budgets from config.
 
 Credentials resolve in this order: `apiKeyEnv`, then `apiKeyFile` (with `~` expanded via `HOME`),
 and for custom Anthropic providers `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN`. Local

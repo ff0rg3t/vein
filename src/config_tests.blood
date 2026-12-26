@@ -198,3 +198,23 @@ test "load_config picks weatmood default and applies model limits" {
         assert cfg5.max_input_tokens == 96_000u64
     }
 }
+
+test "with_model switches limits for runtime model changes" {
+    let base: Config = default_config()
+    let kimi: Config = with_model(base.clone(), "weatmood/kimi-k3")
+    assert kimi.model == "weatmood/kimi-k3"
+    assert kimi.context_window == 1_048_576u64
+    assert kimi.max_input_tokens == 786_432u64
+    let small: Config = with_model(kimi.clone(), "opencode/gpt-5.3-codex-spark")
+    assert small.model == "opencode/gpt-5.3-codex-spark"
+    assert small.context_window == 128_000u64
+    assert small.max_input_tokens == 96_000u64
+    // Output budget is clamped to a model with a small output limit.
+    let capped: Config = with_model(small.clone(), "opencode/big-pickle")
+    assert capped.context_window == 200_000u64
+    assert capped.max_tokens <= 32_000u64
+    // Unknown model keeps base defaults rather than inheriting the previous model's window.
+    let unknown: Config = with_model(kimi.clone(), "custom/unknown")
+    assert unknown.context_window == 128_000u64
+    assert unknown.max_input_tokens == 96_000u64
+}
