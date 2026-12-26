@@ -68,8 +68,8 @@ are built in:
 
 - `weatmood` (WeaMood, `https://weatmood.com/v1`, `WEATMOOD_API_KEY`, with the OpenCode key file
   fallback `~/.config/opencode/secrets/weatmood.key`) — 13 models.
-- `opencode` (OpenCode Zen, `https://opencode.ai/inference/openai/v1`, `OPENCODE_API_KEY`) — 93 chat
-  models from the public inference catalog.
+- `opencode` (OpenCode Zen, `https://opencode.ai/inference/openai/v1`, `OPENCODE_API_KEY`) — the 9
+  free (zero-cost) chat models from the public inference catalog.
 
 `src/models.blood` holds both catalogs with display names, context windows and maximum output
 tokens. A custom provider with `kind: "openai"` (chat completions) or `kind: "anthropic"` (Messages

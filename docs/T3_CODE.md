@@ -52,10 +52,9 @@ requests ACP v2 first; vein replies with protocol version 1 and T3 falls back to
    }
    ```
 
-4. Start a thread and pick a model. vein reports its 106 built-in models (plus any user models)
-   through ACP `configOptions`. T3 Code caps a select option at 64 choices, so later OpenCode Zen
-   models may need to be added under **Custom models** in T3 Code; they all remain available in the
-   TUI and `vein models`. Models must resolve through vein's provider config.
+4. Start a thread and pick a model. vein reports its 22 built-in models (plus any user models)
+   through ACP `configOptions`. Models not in the built-in catalog can be added under
+   **Custom models** in T3 Code; they must resolve through vein's provider config.
 
 ## What works
 

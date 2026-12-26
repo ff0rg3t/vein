@@ -68,14 +68,19 @@ test "config overlay only changes named fields" {
 
 test "builtin catalogs include weatmood and opencode models" {
     let models: Vec<ModelEntry> = builtin_models()
-    assert models.len() == 106u64
+    assert models.len() == 22u64
     assert models[0u64].id == "weatmood/deepseek-v4.1-flash-1214"
     assert models[0u64].context_window == 1_000_000u64
     assert models[0u64].max_output_tokens == 393_216u64
     assert models.any { m => m.id == "weatmood/kimi-k3.1-pro" && m.context_window == 1_048_576u64 }
-    assert models.any { m => m.id == "opencode/gpt-6.3-astra" && m.context_window == 1_050_000u64 }
-    assert models.any { m => m.id == "opencode/deepseek-v4.1-flash" && m.context_window == 1_000_000u64 }
-    assert models.any { m => m.id == "opencode/claude-sonnet-5-6" }
+    assert models.any { m => m.id == "opencode/big-pickle" && m.context_window == 200_000u64 }
+    assert models.any { m => m.id == "opencode/deepseek-v4.1-flash-free" && m.context_window == 200_000u64 }
+    assert models.any { m => m.id == "opencode/nemotron-3.5-lightning-free" && m.max_output_tokens == 262_144u64 }
+    assert models.any { m => m.id == "opencode/muse-ember-1.1-free" && m.context_window == 1_048_576u64 }
+    // Only free OpenCode models are built in; paid ones are not.
+    assert !models.any { m => m.id == "opencode/claude-sonnet-5-6" }
+    assert !models.any { m => m.id == "opencode/gpt-6.3-astra" }
+    assert models.filter { m => m.id.starts_with("opencode/") }.len() == 9u64
 }
 
 test "model catalog merges user overrides with builtin limits" {
@@ -86,7 +91,7 @@ test "model catalog merges user overrides with builtin limits" {
     ]
     cfg.model = "weatmood/deepseek-v4.1-flash-1214"
     let models: Vec<ModelEntry> = catalog_models(cfg)
-    assert models.len() == 107u64
+    assert models.len() == 23u64
     assert models[0u64].id == "weatmood/kimi-k3"
     assert models[0u64].name == "Kimi Override"
     assert models[0u64].context_window == 1_048_576u64
@@ -191,11 +196,11 @@ test "load_config picks weatmood default and applies model limits" {
         // Project config overrides the global one.
         std.sys.write_text("/cfg/vein.json", "{}") ?? ()
         std.sys.Fs.make_dir_all("/work/.vein") ?? ()
-        std.sys.write_text("/work/.vein/config.json", r#"{"model":"opencode/gpt-5.3-codex-spark"}"#) ?? ()
+        std.sys.write_text("/work/.vein/config.json", r#"{"model":"opencode/deepseek-v4.1-flash-free"}"#) ?? ()
         let cfg5: Config = load_config("/work")
-        assert cfg5.model == "opencode/gpt-5.3-codex-spark"
-        assert cfg5.context_window == 128_000u64
-        assert cfg5.max_input_tokens == 96_000u64
+        assert cfg5.model == "opencode/deepseek-v4.1-flash-free"
+        assert cfg5.context_window == 200_000u64
+        assert cfg5.max_input_tokens == 150_000u64
     }
 }
 
@@ -205,13 +210,14 @@ test "with_model switches limits for runtime model changes" {
     assert kimi.model == "weatmood/kimi-k3"
     assert kimi.context_window == 1_048_576u64
     assert kimi.max_input_tokens == 786_432u64
-    let small: Config = with_model(kimi.clone(), "opencode/gpt-5.3-codex-spark")
-    assert small.model == "opencode/gpt-5.3-codex-spark"
-    assert small.context_window == 128_000u64
-    assert small.max_input_tokens == 96_000u64
+    let small: Config = with_model(kimi.clone(), "opencode/iceman-free")
+    assert small.model == "opencode/iceman-free"
+    assert small.context_window == 262_144u64
+    assert small.max_input_tokens == 196_608u64
     // Output budget is clamped to a model with a small output limit.
     let capped: Config = with_model(small.clone(), "opencode/big-pickle")
     assert capped.context_window == 200_000u64
+    assert capped.max_input_tokens == 150_000u64
     assert capped.max_tokens <= 32_000u64
     // Unknown model keeps base defaults rather than inheriting the previous model's window.
     let unknown: Config = with_model(kimi.clone(), "custom/unknown")

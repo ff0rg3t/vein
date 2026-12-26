@@ -70,7 +70,7 @@ A minimal optional config picks another model:
 ```
 
 `vein` resumes the newest TUI session for the current directory if one exists. `vein init
-<provider/model>` writes a project-local `.vein/config.json`; `vein models` lists all 106 built-in
+<provider/model>` writes a project-local `.vein/config.json`; `vein models` lists all 22 built-in
 models with credential status and context window (and any custom models you add).
 
 A full example with every knob is in [`config/vein.example.json`](config/vein.example.json).
@@ -94,14 +94,15 @@ Only two providers are built in:
   `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash`, `deepseek-v4-pro-0813`, `qwen4-max`,
   `qwen3.8-flash`, `kimi-k3`, `kimi-k3.1-pro`, `glm-5.3`, `glm-5.4`, `glm-5.3-flash`,
   `minimax-m3.1-flash`, `gpt-6.3-astra`).
-- **OpenCode Zen** — 93 chat models from `https://opencode.ai/inference/v1/models` (Claude, GPT,
-  Gemini, Grok, Muse, Qwen, DeepSeek, Kimi, GLM, MiniMax, Mistral, Nemotron and free-tier models).
-  Paid models work with `OPENCODE_API_KEY`; free-tier models may be restricted to the OpenCode
-  client by OpenCode. T3 Code's provider picker caps its list at 64 entries, so later models can be
-  picked in the TUI/`vein models` or added as custom models in T3.
+- **OpenCode Zen** — the 9 free (zero-cost) chat models from `https://opencode.ai/inference/v1/models`
+  (`big-pickle`, `mimo-v2.6-flash-free`, `deepseek-v4.1-flash-free`, `iceman-free`,
+  `nemotron-3.5-super-vl-free`, `nemotron-3.5-lightning-free`, `hy4-flash-free`,
+  `muse-ember-1.1-free`, `flint-v1.1-free`). They use `OPENCODE_API_KEY`; free-tier models may be
+  restricted to the OpenCode client by OpenCode. Paid OpenCode models can still be added as custom
+  models if needed.
 
 Model ids use `provider/model`, for example `weatmood/deepseek-v4.1-flash-1214` or
-`opencode/claude-sonnet-5-5`. Each built-in model records the catalog's context window and maximum
+`opencode/deepseek-v4.1-flash-free`. Each built-in model records the catalog's context window and maximum
 output. Unless you set `contextWindow` / `maxInputTokens` / `maxTokens` explicitly, vein uses the
 selected model's window and budgets 75% of it for input; when no model is configured it falls back
 to the first WeaMood model.

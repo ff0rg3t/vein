@@ -218,23 +218,25 @@ test "tui scrolling never goes past either end" {
 test "tui model picker filters by provider and fuzzy query" {
     let cfg: Config = default_config()
     let all: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_ALL, "")
-    assert all.len() == 106u64
+    assert all.len() == 22u64
     let wm: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_WEATMOOD, "")
     assert wm.len() == 13u64
     assert wm[0u64].id == "weatmood/deepseek-v4.1-flash-1214"
     let oc: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_OPENCODE, "")
-    assert oc.len() == 93u64
-    assert picker_filter_count(cfg.clone(), PICKER_FILTER_ALL) == 106u64
+    assert oc.len() == 9u64
+    assert oc.any { m => m.id == "opencode/deepseek-v4.1-flash-free" }
+    assert !oc.any { m => m.id.contains("claude") }
+    assert picker_filter_count(cfg.clone(), PICKER_FILTER_ALL) == 22u64
     assert picker_filter_count(cfg.clone(), PICKER_FILTER_WEATMOOD) == 13u64
-    assert picker_filter_count(cfg.clone(), PICKER_FILTER_OPENCODE) == 93u64
+    assert picker_filter_count(cfg.clone(), PICKER_FILTER_OPENCODE) == 9u64
     let kimi: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_ALL, "kimi k3")
     assert kimi.len() >= 2u64
     assert kimi[0u64].id.contains("kimi-k3")
-    let sonnet: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_OPENCODE, "sonnet")
-    assert sonnet.len() >= 1u64
-    for m in sonnet.clone() {
-        assert m.id.starts_with("opencode/")
-    }
+    let pickle: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_OPENCODE, "pickle")
+    assert pickle.len() == 1u64
+    assert pickle[0u64].id == "opencode/big-pickle"
+    let paid: Vec<ModelEntry> = model_picker_models(cfg.clone(), PICKER_FILTER_ALL, "sonnet")
+    assert paid.len() == 0u64
     let none: Vec<ModelEntry> = model_picker_models(cfg, PICKER_FILTER_ALL, "zzzzzz-no-model")
     assert none.len() == 0u64
 }
@@ -250,14 +252,14 @@ test "tui picker opens on the active model and applies a filtered selection" {
     assert rows[s.picker_index].id == "weatmood/kimi-k3"
     // Typing a query and applying selects the top filtered match.
     s.picker_query.clear()
-    let _ = s.picker_query.insert("claude sonnet 5")
+    let _ = s.picker_query.insert("deepseek 1214 free")
     s.picker_index = 0u64
     let env = std.sys.EnvMap.from([("OPENCODE_API_KEY", "test-key")]) catch { _ => { assert(false); return } }
     provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
         picker_apply_selection(mut s)
     }
     assert !s.picker_visible
-    assert s.model_id.starts_with("opencode/claude-sonnet-5")
+    assert s.model_id == "opencode/deepseek-v4.1-flash-free"
     assert s.session.model == s.model_id
     assert s.cfg.model == s.model_id
     assert s.size == s.cfg.context_window
@@ -273,9 +275,9 @@ test "tui picker overlay renders filters, rows and keys" {
     let app = tui.TestApp.new<TuiEvent>(112u16, 34u16)
     app.draw { mut v => { tui_draw(mut s, mut v); } }
     assert app.contains("Select model")
-    assert app.contains("All 106")
+    assert app.contains("All 22")
     assert app.contains("WeaMood 13")
-    assert app.contains("OpenCode 93")
+    assert app.contains("OpenCode 9")
     assert app.contains("kimi")
     assert app.contains("Kimi K3")
     assert app.contains("weatmood/kimi-k3")
